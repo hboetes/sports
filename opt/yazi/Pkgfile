@@ -10,7 +10,7 @@ source=(https://github.com/sxyazi/yazi.git)
 
 build()
 {
-    # export PATH=$PATH:/home/han/.cargo/bin
+    # export PATH=$PATH:$HOME/.cargo/bin
     cd $name
     cargo build --release --locked
     install -D target/release/yazi $PKG/usr/local/bin/yazi

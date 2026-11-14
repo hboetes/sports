@@ -9,7 +9,7 @@ source=(https://github.com/doy/rbw.git)
 
 build()
 {
-    export PATH=$PATH:/home/han/.cargo/bin
+    export PATH=$PATH:$HOME/.cargo/bin
     cd $name
     cargo install --locked --no-track --root "$PKG/usr/local" rbw
 }

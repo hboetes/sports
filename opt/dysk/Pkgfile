@@ -10,7 +10,7 @@ source=(https://github.com/Canop/dysk.git)
 
 build()
 {
-    export PATH=$PATH:/home/han/.cargo/bin
+    export PATH=$PATH:$HOME/.cargo/bin
     cd $name
     cargo build --release
     for i in $name; do

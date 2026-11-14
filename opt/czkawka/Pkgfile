@@ -8,7 +8,7 @@ source=(https://github.com/qarmin/czkawka.git)
 
 build()
 {
-    export PATH=$PATH:/home/han/.cargo/bin
+    export PATH=$PATH:$HOME/.cargo/bin
     cd $name
     cargo build --release
     install -D target/release/${name}_gui   $PKG/usr/local/bin/${name}_gui
