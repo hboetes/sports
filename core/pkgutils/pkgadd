@@ -86,7 +86,7 @@ find_conflicts()
         # ... and all the footprints of all _other_ packages in
         # the dbase on stdout.  /dev/null on the end is an empty
         # file incase there are no packages installed.
-        awk -F '\t' '/^[^d]/ {$1=""; $2=""; print $0}' $(find $dbase -name '*-footprint' ! -name "$name-footprint") /dev/null
+        awk -F '\t' '/^[^d]/ {print $3}' $(find $dbase -name '*-footprint' ! -name "$name-footprint") /dev/null
     ) | sort | uniq -d > $TMP1
 
     # remove empty lines from $TMP1
