@@ -1,0 +1,17 @@
+# Description: Wayland File Manager
+# Dependencies: dnf install wlroots-devel xcb-util-wm-devel
+# Dependencies:
+
+name=luceole
+version=git
+release=1
+branch=main
+source=(https://github.com/noctalia-dev/luciole.git)
+
+build()
+{
+    cd $name
+    just configure release
+    just build release
+    DESTDIR=$PKG just install release
+}
