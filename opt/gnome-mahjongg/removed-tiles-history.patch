@@ -1,0 +1,321 @@
+diff --git a/data/org.gnome.Mahjongg.gschema.xml.in b/data/org.gnome.Mahjongg.gschema.xml.in
+index 6140d3f..4433261 100644
+--- a/data/org.gnome.Mahjongg.gschema.xml.in
++++ b/data/org.gnome.Mahjongg.gschema.xml.in
+@@ -26,6 +26,11 @@
+     <key name="background-color" enum="@app-id@.BackgroundColor">
+       <default>"system"</default>
+     </key>
++    <key name="show-removed-tiles" type="b">
++      <default>false</default>
++      <summary>Show removed tiles</summary>
++      <description>Show tiles of which one pair has been removed in a row below the board, in the order they were removed</description>
++    </key>
+     <key name="window-width" type="i">
+       <default>960</default>
+       <summary>Width of the window in pixels</summary>
+diff --git a/data/ui/menu.ui b/data/ui/menu.ui
+index ac37126..6829f48 100644
+--- a/data/ui/menu.ui
++++ b/data/ui/menu.ui
+@@ -111,6 +111,12 @@
+             <attribute name="target">educational</attribute>
+           </item>
+         </section>
++        <section>
++          <item>
++            <attribute name="label" translatable="yes">Show _Removed Tiles</attribute>
++            <attribute name="action">app.show-removed-tiles</attribute>
++          </item>
++        </section>
+       </submenu>
+     </section>
+     <section>
+diff --git a/src/game-view.vala b/src/game-view.vala
+index e55e781..de1e070 100644
+--- a/src/game-view.vala
++++ b/src/game-view.vala
+@@ -12,6 +12,14 @@ public class GameView : Gtk.Widget {
+     private int tile_pattern_width;
+     private int tile_pattern_height;
+ 
++    /* Strip at the bottom showing removed tiles */
++    private const int HISTORY_MAX_TILES = 36;
++    private const double HISTORY_MAX_HEIGHT_FRACTION = 0.1;
++    private int history_x_offset;
++    private int history_y_offset;
++    private int history_tile_width;
++    private int history_tile_height;
++
+     public Rsvg.Handle? theme_handle;
+     public Gdk.Texture? texture;
+     public Cairo.Pattern? cairo_pattern;
+@@ -32,6 +40,17 @@ public class GameView : Gtk.Widget {
+     private const int MIN_TILE_SHAKE_AMPLITUDE = 3;
+     private const double TILE_SHAKE_SCALE_FACTOR = 0.04;
+ 
++    private bool _show_removed_tiles;
++    public bool show_removed_tiles {
++        get { return _show_removed_tiles; }
++        set {
++            if (_show_removed_tiles == value)
++                return;
++            _show_removed_tiles = value;
++            queue_draw ();
++        }
++    }
++
+     private Game? _game;
+     public Game? game {
+         get { return _game; }
+@@ -88,8 +107,6 @@ public class GameView : Gtk.Widget {
+ 
+             /* Select image for this tile, or blank image if paused */
+             var tile_number = game.paused ? -1 : tile.number;
+-            var texture_x = get_image_offset (tile_number) * tile_pattern_width;
+-            var texture_y = tile.highlighted ? tile_pattern_height : 0;
+ 
+             /* Draw the tile */
+             int tile_x, tile_y;
+@@ -98,38 +115,71 @@ public class GameView : Gtk.Widget {
+             if (tile.shaking)
+                 tile_x += tile.shake_offset;
+ 
+-            var tile_rect = Graphene.Rect ();
+-            tile_rect.init (tile_x, tile_y, tile_pattern_width, tile_pattern_height);
+-
+-            snapshot.push_clip (tile_rect);
+-
+-            if (texture_node != null) {
+-                snapshot.translate (Graphene.Point () {
+-                    x = tile_x - texture_x,
+-                    y = tile_y - texture_y
+-                });
+-                snapshot.append_node (texture_node);
+-            } else {
+-                /* Cairo fallback */
+-                var ctx = snapshot.append_cairo (tile_rect);
+-                var matrix = Cairo.Matrix.identity ();
+-
+-                matrix.scale (
+-                    (double) loaded_theme_width / (double) rendered_theme_width,
+-                    (double) loaded_theme_height / (double) rendered_theme_height
+-                );
+-                matrix.translate (texture_x - tile_x, texture_y - tile_y);
++            draw_tile_image (snapshot, texture_node, tile_number, tile.highlighted,
++                             tile_x, tile_y, 1.0);
++        }
+ 
+-                cairo_pattern.set_matrix (matrix);
+-                ctx.set_source (cairo_pattern);
++        /* Draw removed tiles in the order they were removed */
++        if (history_tile_width > 0 && tile_pattern_width > 0) {
++            var scale = (double) history_tile_width / tile_pattern_width;
++            var x = history_x_offset;
+ 
+-                ctx.rectangle (tile_x, tile_y, tile_pattern_width, tile_pattern_height);
+-                ctx.fill ();
++            foreach (unowned var tile in game.get_removed_history ()) {
++                var tile_number = game.paused ? -1 : tile.number;
++                draw_tile_image (snapshot, texture_node, tile_number, false,
++                                 x, history_y_offset, scale);
++                x += history_tile_width;
+             }
+-            snapshot.pop ();
+         }
+     }
+ 
++    private void draw_tile_image (Gtk.Snapshot snapshot, Gsk.RenderNode? texture_node,
++                                  int tile_number, bool highlighted,
++                                  int tile_x, int tile_y, double scale) {
++        var texture_x = get_image_offset (tile_number) * tile_pattern_width;
++        var texture_y = highlighted ? tile_pattern_height : 0;
++        var width = tile_pattern_width * scale;
++        var height = tile_pattern_height * scale;
++
++        var tile_rect = Graphene.Rect ();
++        tile_rect.init (tile_x, tile_y, (float) width, (float) height);
++
++        snapshot.push_clip (tile_rect);
++
++        if (texture_node != null) {
++            snapshot.translate (Graphene.Point () {
++                x = tile_x,
++                y = tile_y
++            });
++            if (scale != 1.0)
++                snapshot.scale ((float) scale, (float) scale);
++            snapshot.translate (Graphene.Point () {
++                x = -texture_x,
++                y = -texture_y
++            });
++            snapshot.append_node (texture_node);
++        } else {
++            /* Cairo fallback */
++            var ctx = snapshot.append_cairo (tile_rect);
++            var matrix = Cairo.Matrix.identity ();
++
++            matrix.scale (
++                (double) loaded_theme_width / (double) rendered_theme_width,
++                (double) loaded_theme_height / (double) rendered_theme_height
++            );
++            matrix.translate (texture_x, texture_y);
++            matrix.scale (1.0 / scale, 1.0 / scale);
++            matrix.translate (-tile_x, -tile_y);
++
++            cairo_pattern.set_matrix (matrix);
++            ctx.set_source (cairo_pattern);
++
++            ctx.rectangle (tile_x, tile_y, width, height);
++            ctx.fill ();
++        }
++        snapshot.pop ();
++    }
++
+     public void set_theme (string? theme_path, GameView? game_view = null, string? fallback_theme_path = null) {
+         this.texture = null;
+         this.cairo_pattern = null;
+@@ -281,7 +331,22 @@ public class GameView : Gtk.Widget {
+             return;
+ 
+         var width = get_width ();
+-        var height = get_height ();
++        var full_height = get_height ();
++
++        /* Reserve a strip at the bottom for removed tiles. Its size only
++         * depends on the widget size, so the board doesn't jump around. */
++        var history_margin = show_removed_tiles ? (int) double.max (2, full_height / 200) : 0;
++        history_tile_width = (int) double.min (
++            (double) (width - 2 * history_margin) / HISTORY_MAX_TILES,
++            full_height * HISTORY_MAX_HEIGHT_FRACTION / theme_aspect
++        );
++        if (!show_removed_tiles || history_tile_width < 1)
++            history_tile_width = 0;
++        history_tile_height = (int) (history_tile_width * theme_aspect);
++        history_x_offset = (width - history_tile_width * HISTORY_MAX_TILES) / 2;
++        history_y_offset = full_height - history_tile_height - history_margin;
++
++        var height = full_height - history_tile_height - 2 * history_margin;
+ 
+         /* Shrink border width at smaller window size (mobile screens) */
+         var h_border = (float) width / 220;
+diff --git a/src/game.vala b/src/game.vala
+index 136f181..25df22f 100644
+--- a/src/game.vala
++++ b/src/game.vala
+@@ -495,6 +495,46 @@ public class Game {
+         autoplay_end_game_timeout_cb ();
+     }
+ 
++    /* Removed tiles to display, in the order they were removed. One tile is
++     * returned per face of which exactly one pair has been removed. Once both
++     * pairs of a face are gone, that face is no longer listed. */
++    public Tile[] get_removed_history () {
++        var face_count = new int[36];
++        var face_tile = new Tile?[36];
++
++        foreach (unowned var tile in tiles) {
++            if (tile.visible || tile.number < 0)
++                continue;
++
++            var face = tile.number / 4;
++            if (face < 0 || face >= 36)
++                continue;
++
++            face_count[face]++;
++            if (face_tile[face] == null || tile.move > face_tile[face].move)
++                face_tile[face] = tile;
++        }
++
++        Tile[] history = null;
++        for (var face = 0; face < 36; face++)
++            if (face_count[face] == 2)
++                history += face_tile[face];
++
++        /* Insertion sort by move, stable for equal moves (e.g. after a shuffle,
++         * which resets all move numbers) */
++        for (var i = 1; i < history.length; i++) {
++            var t = history[i];
++            var j = i - 1;
++            while (j >= 0 && history[j].move > t.move) {
++                history[j + 1] = history[j];
++                j--;
++            }
++            history[j + 1] = t;
++        }
++
++        return history;
++    }
++
+     public Iterator iterator () {
+         return new Iterator (this);
+     }
+diff --git a/src/gnome-mahjongg.vala b/src/gnome-mahjongg.vala
+index 50af590..35a8870 100644
+--- a/src/gnome-mahjongg.vala
++++ b/src/gnome-mahjongg.vala
+@@ -26,6 +26,7 @@ public class Mahjongg : Adw.Application {
+         { "layout-progression", null, "s", "''", layout_progression_cb },
+         { "background-color", null, "s", "''", background_color_cb },
+         { "theme", null, "s", "''", theme_cb },
++        { "show-removed-tiles", show_removed_tiles_cb, null, "false" },
+         { "rules", rules_cb },
+         { "about", about_cb },
+         { "quit", quit }
+@@ -93,6 +94,9 @@ public class Mahjongg : Adw.Application {
+         unowned var theme_action = lookup_action ("theme") as SimpleAction;
+         theme_action.set_state (new Variant.@string (theme));
+ 
++        unowned var show_removed_tiles_action = lookup_action ("show-removed-tiles") as SimpleAction;
++        show_removed_tiles_action.set_state (new Variant.boolean (settings.get_boolean ("show-removed-tiles")));
++
+         var save_path = Path.build_filename (Environment.get_user_data_dir (), "gnome-mahjongg", "gamesave");
+         game_save = new GameSave (save_path);
+ 
+@@ -283,6 +287,16 @@ public class Mahjongg : Adw.Application {
+         }
+     }
+ 
++    private void show_removed_tiles_cb (SimpleAction action, Variant? parameter) {
++        var show = !action.get_state ().get_boolean ();
++        action.set_state (new Variant.boolean (show));
++
++        if (settings.get_boolean ("show-removed-tiles") != show) {
++            settings.set_boolean ("show-removed-tiles", show);
++            settings.apply ();
++        }
++    }
++
+     private void hint_cb () {
+         game.show_hint ();
+     }
+diff --git a/src/window.vala b/src/window.vala
+index 85a5a60..cf523bb 100644
+--- a/src/window.vala
++++ b/src/window.vala
+@@ -70,6 +70,7 @@ public class MahjonggWindow : Adw.ApplicationWindow {
+ 
+         settings.changed.connect (conf_value_changed_cb);
+         update_theme ();
++        update_show_removed_tiles ();
+     }
+ 
+     public void new_game (Game game, bool rotate_map = false) {
+@@ -130,6 +131,17 @@ public class MahjonggWindow : Adw.ApplicationWindow {
+     private void conf_value_changed_cb (Settings settings, string key) {
+         if (key == "tileset" || key == "background-color")
+             update_theme ();
++        else if (key == "show-removed-tiles")
++            update_show_removed_tiles ();
++    }
++
++    private void update_show_removed_tiles () {
++        var show = settings.get_boolean ("show-removed-tiles");
++        for (var child = stack.get_first_child (); child != null; child = child.get_next_sibling ()) {
++            var view = child as GameView;
++            if (view != null)
++                view.show_removed_tiles = show;
++        }
+     }
+ 
+     private void moved_cb () {
