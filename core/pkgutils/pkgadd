@@ -335,6 +335,9 @@ if [[ $UPGRADE == true ]] && [[ -f $dbase/$name-metadata ]]; then
     source $dbase/$name-metadata
     whitelisted_hash=$post_install_hash
     old_post_install=$(typeset -f post-install 2>/dev/null)
+    # Forget the old functions, otherwise they would still be defined
+    # if the new package doesn't provide them.
+    unfunction post-install post-uninstall 2> /dev/null
 fi
 
 if [ "$UPGRADE" = true ]; then
