@@ -12,13 +12,13 @@ build()
 {
     cd $name
     unset CC
-    export PATH=$PATH:/usr/local/go/bin
+    export PATH=$PATH:/usr/local/go/bin GOBIN=$PKG/usr/local/bin
     case $(uname -m) in
         aarch64)
-            GOOS=linux GOARCH=arm64 GOARM=7 GOBIN=$PKG/usr/local/bin go install
+            GOOS=linux GOARCH=arm64 GOARM=7 go install
             ;;
         x86_64)
-            CGO_ENABLED=0 GOBIN=$PKG/usr/local/bin go install
+            CGO_ENABLED=0 go install
             ;;
     esac
 }
