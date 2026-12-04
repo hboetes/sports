@@ -1,0 +1,29 @@
+# Description: Your Own Document Language, pre-document language and tools
+# URL: https://fbb-git.gitlab.io/yodl/
+# Maintainer:
+# Depends on: icmake
+
+name=yodl
+version=4.05.01
+release=1
+source=(https://gitlab.com/fbb-git/$name/-/archive/$version/$name-$version.tar.gz)
+
+build() {
+    cd $name-$version/$name
+
+    # let pkgmk strip, not the build script
+    sed -i '/strip/s|"-s"|""|g' icmake/program
+    # Fix the install path
+    sed -i 's|BASE    = "/usr";|BASE    = "/usr/local";|' INSTALL.im
+    sed -i '1s|^#!/usr/bin/icmake|#!/usr/local/bin/icmake|' build
+
+    ./build programs
+    ./build macros
+    ./build man
+
+    ./build install programs $PKG
+    ./build install macros $PKG
+    ./build install man $PKG
+
+    rm -rf $PKG/usr/local/share/doc
+}

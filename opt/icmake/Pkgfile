@@ -1,0 +1,28 @@
+# Description: Hybrid between a make utility and a shell scripting language
+# URL: https://fbb-git.gitlab.io/icmake/
+# Maintainer:
+# Depends on:
+
+name=icmake
+version=13.05.01
+release=1
+source=(https://gitlab.com/fbb-git/$name/-/archive/$version/$name-$version.tar.gz)
+
+build() {
+    cd $name-$version/$name
+
+    # BINDIR, LIBDIR, etc. are compiled in; CONFDIR to /usr/local/etc
+    sed -i 's|"/usr/|"/usr/local/|' INSTALL.im
+    # icmbuild runs icmake by absolute path
+    sed -i 's|"/usr/bin/icmake |"/usr/local/bin/icmake |' icmbuild/main.cc
+
+    export CXXFLAGS="$CXXFLAGS --std=c++26"
+    export ICMAKE_CPPSTD="--std=c++26"
+
+    ./prepare x
+    ./buildlib x
+    ./build x
+    ./install all $PKG
+
+    rm -rf $PKG/usr/local/share/doc
+}

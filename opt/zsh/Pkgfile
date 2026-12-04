@@ -21,7 +21,7 @@ build()
     Util/preconfig
 
     # building yodl/icmake/bobcat is a trip into a madhouse.
-    cp $SRC/Makefile.in .
+    # cp $SRC/Makefile.in .
 
     export CFLAGS="-g -O0"
     ./configure \
