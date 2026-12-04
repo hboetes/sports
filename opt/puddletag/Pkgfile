@@ -1,6 +1,6 @@
 # Description: music file tagger
 # URL:         https://github.com/keithgg/puddletag
-
+# Dependencies: python3-acoustid
 name=puddletag
 version=git
 # branch=master
