@@ -31,26 +31,37 @@ interrupted()
 
 atexit()
 {
-    if [ -f "$TMPFILE" ]; then
-        rm -f "$TMPFILE"
+    if [ -d "$WORKDIR" ]; then
+        rm -rf "$WORKDIR"
     fi
 }
 
+# Installed and rejected files may be readable by root only (e.g.
+# config files containing passwords), and $n doesn't run as root, so
+# diff and merge through sudo. $3 lies in a private directory, not
+# directly in /tmp, so root may write to it with fs.protected_regular.
 rejmerge_diff()
 {
-    diff -up "$1" "$2" > "$3"
+    sudo diff -up "$1" "$2" > "$3"
 }
 
 rejmerge_merge()
 {
     echo "Use \`h' for usage."
     echo "left: $1 | right: $2"
-    sdiff -o "$3" -W --text --suppress-common-lines "$1" "$2"
+    sudo sdiff -o "$3" -W --text --suppress-common-lines "$1" "$2"
 }
 
 merge_menu()
 {
     rejmerge_merge "$1" "$2" "$TMPFILE"
+    # diff(1) style status: 2 means trouble, e.g. an unreadable file.
+    if [ $? -gt 1 ]; then
+        warning "Merging failed, skipping $1."
+        : > "$TMPFILE"
+        question "Press any key to continue."
+        return
+    fi
 
     while :; do
         message "Merged $1"
@@ -87,6 +98,13 @@ merge_menu()
 diff_menu()
 {
     rejmerge_diff "$1" "$2" "$TMPFILE"
+    # diff(1) style status: 2 means trouble, e.g. an unreadable file.
+    if [ $? -gt 1 ]; then
+        warning "Comparing failed, skipping $1."
+        : > "$TMPFILE"
+        question "Press any key to continue."
+        return
+    fi
 
     while :; do
         message "$1"
@@ -125,7 +143,7 @@ file_menu()
 {
     while :; do
         message "$1"
-        file "$1" "$2"
+        sudo file "$1" "$2"
         while :; do
             question "[K]eep [U]pgrade [D]iff [S]kip?"
 
@@ -209,11 +227,11 @@ main()
     local REJECTED_FILES_FOUND=no
 
     # Check regular files
-    for REJECTED_FILE in ${(f)"$(find $REJECTED_DIR -type f)"}; do
+    for REJECTED_FILE in ${(f)"$(sudo find $REJECTED_DIR -type f)"}; do
         clear
         INSTALLED_FILE="${REJECTED_FILE##$REJECTED_DIR}"
         INSTALLED_FILE="$REJMERGE_ROOT/${INSTALLED_FILE#/*/}"
-        if [ ! -e "$INSTALLED_FILE" ] || cmp -s "$INSTALLED_FILE" "$REJECTED_FILE"; then
+        if ! sudo test -e "$INSTALLED_FILE" || sudo cmp -s "$INSTALLED_FILE" "$REJECTED_FILE"; then
             sudo rm -f "$REJECTED_FILE"
         else
             REJECTED_FILES_FOUND=yes
@@ -222,11 +240,11 @@ main()
     done
 
     # Check non-regular files
-    for REJECTED_FILE in ${(f)"$(find $REJECTED_DIR ! -type d ! -type f)"}; do
+    for REJECTED_FILE in ${(f)"$(sudo find $REJECTED_DIR ! -type d ! -type f)"}; do
         clear
         INSTALLED_FILE="${REJECTED_FILE##$REJECTED_DIR}"
         INSTALLED_FILE="$REJMERGE_ROOT/${INSTALLED_FILE#/*/}"
-        if [ ! -e "$INSTALLED_FILE" ]; then
+        if ! sudo test -e "$INSTALLED_FILE"; then
             sudo rm -f "$REJECTED_FILE"
         else
             REJECTED_FILES_FOUND=yes
@@ -258,6 +276,8 @@ REJMERGE_CONF="/etc/rejmerge.conf"
 REJECTED_DIR="/var/package/rejects"
 PAGER=more
 EDITOR=${EDITOR:-mg}
-TMPFILE=$(mktemp) || error1 "Can't create a tempfile (filesystem full, probably.)"
+WORKDIR=$(mktemp -d) || error1 "Can't create a temporary directory (filesystem full, probably.)"
+TMPFILE=$WORKDIR/result
+: > "$TMPFILE"
 
 main "$@"

@@ -26,6 +26,10 @@ When \fBrejmerge\fP is started it will source \fI/etc/rejmerge.conf\fP.
 This file can be used to alter the way \fBrejmerge\fP displays file differences and performs file
 merges. Changing the default behaviour is done by re-defining the shell functions \fBrejmerge_diff()\fP
 and/or \fBrejmerge_merge()\fP.
+\fBrejmerge\fP doesn't run as root, but installed and rejected files may be
+readable by root only, so these functions should read them through \fBsudo\fP(8).
+They should return 2 or higher on trouble, like \fBdiff\fP(1); the file is
+then skipped.
 .TP
 .B rejmerge_diff()
 This function is executed once for each rejected file. Arguments \fB$1\fP and \fB$2\fP contain the paths
@@ -56,12 +60,12 @@ Example:
 
 rejmerge_diff() {
         # Use diff(1) to produce side-by-side output
-        diff -y $1 $2 > $3
+        sudo diff -y "$1" "$2" > "$3"
 }
 
 rejmerge_merge() {
         # Use sdiff(1) to merge
-        sdiff -o $3 $1 $2
+        sudo sdiff -o "$3" "$1" "$2"
 }
 
 # End of file
