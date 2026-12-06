@@ -40,7 +40,7 @@ footprint()
     # the date and time columns, so paths containing spaces survive).
     # Then remove the destination part of symlinks and hardlinks,
     # otherwise we can't remove them later on.
-    tar tzvf $1 | sed -E \
+    tar --quoting-style=literal -tzvf $1 | sed -E \
         -e 's|^([^ ]+) +([^ ]+) +[^ ]+ +[^ ]+ +[^ ]+ (.*)$|\1\t\2\t\3|' \
         -e 's|^(l[^\t]*\t[^\t]*\t.*) -> .*$|\1|' \
         -e 's|^(h[^\t]*\t[^\t]*\t.*) link to .*$|\1|' > $TMP1 || error 'something went really wrong.'

@@ -47,7 +47,7 @@ mktempfiles()
     dirsnewpackage=$DIR/dirsnewpackage
 
     # Put files and dirs in sepperate files.
-    tar tf $path_package | grep -Ev "^var/package/" > $TMP1
+    tar --quoting-style=literal -tf $path_package | grep -Ev "^var/package/" > $TMP1
     grep -v '/$' $TMP1 > $filesnewpackage
     grep    '/$' $TMP1 > $dirsnewpackage
 
