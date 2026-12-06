@@ -225,6 +225,17 @@ main()
     fi
 
     local REJECTED_FILES_FOUND=no
+    local REJECTED_PKG
+    local -a REMOVED_PKGS
+
+    # Rejects of packages that are no longer installed are of no use.
+    # Reported at the end, the menus below clear the screen.
+    for REJECTED_PKG in ${(f)"$(sudo find $REJECTED_DIR -mindepth 1 -maxdepth 1 -type d)"}; do
+        if ! sudo test -e "${REJECTED_DIR%/*}/${REJECTED_PKG##*/}-footprint"; then
+            sudo rm -rf "$REJECTED_PKG"
+            REMOVED_PKGS+=("${REJECTED_PKG##*/}")
+        fi
+    done
 
     # Check regular files
     for REJECTED_FILE in ${(f)"$(sudo find $REJECTED_DIR -type f)"}; do
@@ -254,6 +265,11 @@ main()
 
     # Remove empty directories
     sudo find $REJECTED_DIR -mindepth 1 -depth -empty -exec rmdir {} \;
+
+    if (( $#REMOVED_PKGS )); then
+        message "Removed rejects of packages that are no longer installed:"
+        print -l -- "${REMOVED_PKGS[@]}"
+    fi
 
     if [ "$REJECTED_FILES_FOUND" = no ]; then
         echo "Nothing to merge"
