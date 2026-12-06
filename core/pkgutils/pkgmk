@@ -757,6 +757,59 @@ meson_build() {
     DESTDIR=$PKG meson install -C build
 }
 
+limit_resources()
+{
+    local jobs memjobs memkb max controllers
+    local -a scope
+
+    # Parallel jobs for make and cmake: PKGMK_MAX_CPU percent of the
+    # cores, rounded, at least 1.
+    jobs=$(( ($(nproc) * PKGMK_MAX_CPU + 50) / 100 ))
+    (( jobs < 1 )) && jobs=1
+
+    # Memory: PKGMK_MAX_MEM percent of the physical memory. Not needed
+    # when already running in the scope set up below.
+    if [ -z "$PKGMK_IN_SCOPE" ] && (( PKGMK_MAX_MEM < 100 )); then
+        # With systemd, run pkgmk ("$@") again in a user scope (a
+        # cgroup) with a real limit: above PKGMK_MAX_MEM the build is
+        # slowed down, 10 points above it, it is killed. No root
+        # needed. Without a delegated memory controller the limits
+        # would be silently ignored, without a user session
+        # systemd-run fails; both are checked first.
+        max=$(( PKGMK_MAX_MEM + 10 ))
+        (( max > 100 )) && max=100
+        scope=(systemd-run --user --scope --quiet
+               -p MemoryHigh=$PKGMK_MAX_MEM% -p MemoryMax=$max%)
+        controllers=/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/cgroup.controllers
+        if whence -p systemd-run > /dev/null &&
+           [[ -r $controllers && $(<$controllers) == *memory* ]] &&
+           "${scope[@]}" true > /dev/null 2>&1; then
+            PKGMK_IN_SCOPE=1 exec "${scope[@]}" -- "$@"
+        fi
+
+        # Otherwise limit memory indirectly through the number of
+        # jobs, assuming up to 2 GiB per compiler process.
+        case $(uname) in
+            Linux)
+                memkb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+                ;;
+            *BSD)
+                memkb=$(( $(sysctl -n hw.physmem) / 1024 ))
+                ;;
+        esac
+        if [ -n "$memkb" ]; then
+            memjobs=$(( memkb * PKGMK_MAX_MEM / 100 / 2097152 ))
+            (( memjobs < 1 )) && memjobs=1
+            (( memjobs < jobs )) && jobs=$memjobs
+        fi
+    fi
+
+    # Settings from the environment or an older pkgmk.conf take
+    # precedence.
+    export MAKEFLAGS="${MAKEFLAGS:--j$jobs}"
+    export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-$jobs}"
+}
+
 main()
 {
     local FILE TARGET
@@ -779,6 +832,8 @@ main()
         fi
         source $FILE
     done
+
+    limit_resources $ZSH_ARGZERO "$@"
 
     check_directory "$PKGMK_SOURCE_DIR"
     check_directory "$PKGMK_PACKAGE_DIR"
@@ -877,6 +932,8 @@ PKGMK_UPDATE_MD5SUM=no
 PKGMK_IGNORE_MD5SUM=no
 PKGMK_NO_STRIP=no
 PKGMK_CLEAN=no
+PKGMK_MAX_CPU=50
+PKGMK_MAX_MEM=50
 
 SHORTCIRCUIT=no
 
