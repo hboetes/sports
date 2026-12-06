@@ -1,6 +1,6 @@
 #!/bin/sh -e
 
-required="file sudo tar zsh patch"
+required="file tar zsh patch"
 
 pkversion=$(awk -F'=' '/pkversion/ {print $2}' pkgutils.shared)
 

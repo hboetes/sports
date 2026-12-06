@@ -67,7 +67,7 @@ merge_menu()
             case "$answer" in
                 i|I)
                     # Keep permissions
-                    sudo sh -c "cat $TMPFILE > $1"
+                    sudo sh -c 'cat "$1" > "$2"' sh "$TMPFILE" "$1"
                     sudo rm -f "$2"
                     break 2
                     ;;
@@ -100,7 +100,8 @@ diff_menu()
                     break 2
                     ;;
                 u|U)
-                    sudo sh -c "cat $2 > $1"
+                    sudo sh -c 'cat "$1" > "$2"' sh "$2" "$1"
+                    sudo rm -f "$2"
                     break 2
                     ;;
                 m|M)
@@ -134,8 +135,9 @@ file_menu()
                     break 2
                     ;;
                 u|U)
-                    # This keeps permissions intact.
-                    sudo sh -c "$2 > $1"
+                    # Not a regular file (e.g. a symlink): replace
+                    # the installed entry with the rejected one.
+                    sudo mv -f "$2" "$1"
                     break 2
                     ;;
                 d|D)
@@ -172,9 +174,9 @@ parse_options()
                 if [ ! -d "$2" ]; then
                     error1 "root directory $2 doesn't exist or is not a directory."
                 fi
-                REJMERGE_ROOT="$2"
-                REJMERGE_CONF="$2$REJMERGE_CONF"
-                REJECTED_DIR="$2$REJECTED_DIR"
+                REJMERGE_ROOT="${2%/}"
+                REJMERGE_CONF="$REJMERGE_ROOT$REJMERGE_CONF"
+                REJECTED_DIR="$REJMERGE_ROOT$REJECTED_DIR"
                 shift ;;
             -v|--version)
                 version ;;
@@ -207,10 +209,10 @@ main()
     local REJECTED_FILES_FOUND=no
 
     # Check regular files
-    for REJECTED_FILE in $(find $REJECTED_DIR -type f); do
+    for REJECTED_FILE in ${(f)"$(find $REJECTED_DIR -type f)"}; do
         clear
         INSTALLED_FILE="${REJECTED_FILE##$REJECTED_DIR}"
-        INSTALLED_FILE="${REJMERGE_ROOT:=/}${INSTALLED_FILE#/*/}"
+        INSTALLED_FILE="$REJMERGE_ROOT/${INSTALLED_FILE#/*/}"
         if [ ! -e "$INSTALLED_FILE" ] || cmp -s "$INSTALLED_FILE" "$REJECTED_FILE"; then
             sudo rm -f "$REJECTED_FILE"
         else
@@ -220,10 +222,10 @@ main()
     done
 
     # Check non-regular files
-    for REJECTED_FILE in $(find $REJECTED_DIR ! -type d ! -type f); do
+    for REJECTED_FILE in ${(f)"$(find $REJECTED_DIR ! -type d ! -type f)"}; do
         clear
         INSTALLED_FILE="${REJECTED_FILE##$REJECTED_DIR}"
-        INSTALLED_FILE="${REJMERGE_ROOT:=/}${INSTALLED_FILE#/*/}"
+        INSTALLED_FILE="$REJMERGE_ROOT/${INSTALLED_FILE#/*/}"
         if [ ! -e "$INSTALLED_FILE" ]; then
             sudo rm -f "$REJECTED_FILE"
         else

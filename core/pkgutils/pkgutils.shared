@@ -36,7 +36,10 @@ readonly pkversion=0.2
 # Add support for doas, check if sudo is available.
 if ! command -v sudo > /dev/null 2>&1; then
     if command -v doas > /dev/null 2>&1; then
-        alias sudo=doas
+        # A function, not an alias: aliases are only expanded for
+        # literal command words, not for e.g. "run sudo ..." or
+        # commands built in a variable.
+        sudo() { doas "$@"; }
     else
         echo "Please install sudo." >&2
         exit 1
@@ -104,6 +107,19 @@ version()
 {
     message "pkgutils-$pkversion"
     exit 0
+}
+
+# Refresh the shared library cache, honour an alternative root on Linux.
+run_ldconfig()
+{
+    case $(uname) in
+        Linux)
+            ldconfig -r "${root:-/}"
+            ;;
+        *BSD)
+            ldconfig -R
+            ;;
+    esac
 }
 
 replaceyn()

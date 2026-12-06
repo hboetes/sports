@@ -113,20 +113,24 @@ EOF
 
 dbase()
 {
-    root=$1
+    root=${1%/}
     dbase=$root/var/package
-    if [ ! -d $dbase ]; then
-        error "database directory $dbase not found."
-    fi
 }
 
 dbase
 
+# -r may precede any other option.
+while [[ $1 == -r || $1 == --root ]]; do
+    [ -z "$2" ] && error "option $1 requires an argument."
+    dbase $2
+    shift 2
+done
+
+if [ ! -d $dbase ]; then
+    error "database directory $dbase not found."
+fi
+
 case $1 in
-    -r|--root)
-        [ -z $2 ] && error "option $1 requires an argument."
-        dbase $2
-        ;;
     -i|--installed)
         installed $2
         ;;

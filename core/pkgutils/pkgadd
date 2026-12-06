@@ -47,7 +47,7 @@ mktempfiles()
     dirsnewpackage=$DIR/dirsnewpackage
 
     # Put files and dirs in sepperate files.
-    tar tf $path_package | grep -Ev " var/(package|$)" > $TMP1
+    tar tf $path_package | grep -Ev "^var/package/" > $TMP1
     grep -v '/$' $TMP1 > $filesnewpackage
     grep    '/$' $TMP1 > $dirsnewpackage
 
@@ -80,35 +80,45 @@ isinstalled()
 
 find_conflicts()
 {
-    (
-        # Put the footprint of this package ...
-        cat $filesnewpackage
-        # ... and all the footprints of all _other_ packages in
-        # the dbase on stdout.  /dev/null on the end is an empty
-        # file incase there are no packages installed.
-        awk -F '\t' '/^[^d]/ {print $3}' $(find $dbase -name '*-footprint' ! -name "$name-footprint") /dev/null
-    ) | sort | uniq -d > $TMP1
+    local footprint others
+    # Footprints of all _other_ installed packages.
+    others=($dbase/*-footprint(N))
+    others=(${others:#$dbase/$name-footprint})
 
-    # remove empty lines from $TMP1
-    sed -i '/^$/d'  $TMP1
+    [ -s $filesnewpackage ] && (( $#others )) || return 0
 
-    if [ -s $TMP1 ]; then
-        cat $TMP1 | while read line; do
-            if [ -z "$FORCE" ]; then
-                /usr/local/bin/pkginfo -o "$line" || error 'aborting.'
-            else
-                # Remove the conflicting line from the database.
-                footprint=$(grep -l "${tab}$line$" $dbase/*-footprint)
-                grep -v "${tab}$line$" $footprint > $footprint.tmp
-                mv $footprint.tmp $footprint
-            fi
-        done
-        if [ -z "$FORCE" ]; then
-            error 12 "These files are conflicting. Use $n -f to force install"
-        else
-            message "Unregistered conflicting files."
-        fi
+    # Print "owner<TAB>path" for every file of the new package that
+    # is already registered by another package. Paths are compared
+    # literally.
+    awk -F '\t' '
+        NR == FNR { new[$0]; next }
+        /^[^d]/ && ($3 in new) {
+            owner = FILENAME
+            sub(".*/", "", owner)
+            sub("-footprint$", "", owner)
+            print owner "\t" $3
+        }' $filesnewpackage $others > $TMP1
+
+    [ -s $TMP1 ] || return 0
+
+    if [ -z "$FORCE" ]; then
+        cat $TMP1
+        error 12 "These files are conflicting. Use $n -f to force install"
     fi
+
+    # Remove the conflicting files from the other footprints.
+    cut -f 2- $TMP1 > $TMP1.paths
+    for footprint in $others; do
+        awk -F '\t' '
+            NR == FNR { c[$0]; next }
+            !(/^[^d]/ && ($3 in c))' $TMP1.paths $footprint > $footprint.tmp
+        if cmp -s $footprint $footprint.tmp; then
+            rm -f $footprint.tmp
+        else
+            mv $footprint.tmp $footprint
+        fi
+    done
+    message "Unregistered conflicting files."
 }
 
 verifypackage()
@@ -167,13 +177,16 @@ makepattern()
                 ;;
         esac
 
-        # YES patterns MUST precede NO patterns.
+        # YES patterns MUST precede NO patterns. tar applies all
+        # transforms in turn, so a YES match is prefixed with a marker
+        # that keeps the anchored NO patterns from matching. The marker
+        # is stripped again by the last transform.
         case $3 in
             YES)
-                pattern=" --transform s|$2|&| $pattern"
+                pattern=" --transform s|$2|.pkgadd-keep/&| $pattern"
                 ;;
             NO)
-                pattern="$pattern --transform s|$2|$rejects/$name/&|"
+                pattern="$pattern --transform s|$2|var/package/rejects/$name/&|"
                 ;;
             *)
                 error 1 "Illegal pattern in $pkgadd_conf"
@@ -181,21 +194,28 @@ makepattern()
         esac
         shift 3
     done
+    if [ -n "$pattern" ]; then
+        pattern="$pattern --transform s|^\.pkgadd-keep/||"
+    fi
 }
 
 
 removeoldfiles()
 {
+    local i
     # This function removes files/dirs found in the old footprint,
-    # but not in the new one.
-    cat $filesnewpackage $filesoldpackage | sort | uniq -u | sed -e 's|\(.*\)|^\1$|' > $TMP1
-    if [ -s $TMP1 ]; then
-        grep -f $TMP1 $filesoldpackage | xargs -r -I % rm -f "${root:=/}%"
-    fi
-    cat $dirsnewpackage $dirsoldpackage | sort | uniq -u | sed -e 's|\(.*\)|^\1$|' > $TMP1
-    if [ -s $TMP1 ]; then
-        grep -f $TMP1 $dirsoldpackage | xargs -r -I % rmdir -p "${root:=/}%" > /dev/null 2>&1
-    fi
+    # but not in the new one. Whole lines are compared literally, the
+    # paths may contain regex metacharacters, quotes or spaces.
+    grep -Fxv -f $filesnewpackage $filesoldpackage | while IFS= read -r i; do
+        rm -f "$root/$i"
+    done
+    # Relative to the root, so rmdir -p can't climb above it.
+    (
+        cd "${root:-/}" || exit 1
+        grep -Fxv -f $dirsnewpackage $dirsoldpackage | while IFS= read -r i; do
+            rmdir -p "$i" > /dev/null 2>&1
+        done
+    )
 }
 
 
@@ -209,7 +229,7 @@ tarcommand()
             message "Installing $name"
         fi
         rm -rf $rejects/$name
-        tar ${pattern} --keep-directory-symlink -zxpf $1 -C ${root:=/}
+        tar ${pattern} --keep-directory-symlink -zxpf $1 -C "${root:-/}"
     else
         error 1 "Only root can add packages."
     fi
@@ -223,17 +243,17 @@ installrejects()
         cd $rejects/$name 2> /dev/null || return 1
         for i in ${(f)"$(find . ! -type d)"}; do
             j=${i#./}
-            if cmp -s "${root:=/}$j" "$j"; then
+            if cmp -s "$root/$j" "$j"; then
                 rm "$j"
             fi
 
-            if [ ! -e "${root:=/}$j" ] && grep -qxF -- "$j" $filesnewpackage; then
+            if [ ! -e "$root/$j" ] && grep -qxF -- "$j" $filesnewpackage; then
                 unrejected=($unrejected $j)
             fi
         done
         if [ -n "$unrejected" ]; then
             rm -f $unrejected
-            tar --keep-directory-symlink -zxpf $path_package -C ${root:=/} $unrejected
+            tar --keep-directory-symlink -zxpf $path_package -C "${root:-/}" $unrejected
         fi
         # Remove all empty dirs in $rejects.
         find $rejects -mindepth 1 -type d -empty -delete
@@ -266,11 +286,10 @@ EOF
 
 dbase()
 {
-    root=$1
+    # Strip a trailing slash, paths are built as $root/path.  The
+    # existence of $dbase is checked after option parsing.
+    root=${1%/}
     dbase=$root/var/package
-    if [ ! -d $dbase ]; then
-        error "database directory $dbase not found."
-    fi
 }
 
 dbase
@@ -375,10 +394,10 @@ else
 fi
 
 # Add footprint to the database.
-/usr/local/bin/pkginfo -f "$path_package"  > $dbase/$name-footprint || error 'aborting.'
+/usr/local/bin/pkginfo -f "$path_package"  > $dbase/$name-footprint || error 1 'aborting.'
 
 # Run ldconfig if the package contains libraries.
-grep -Fq '\.so' $dbase/$name-footprint && ldconfig -R
+grep -Eq '\.so(\.[0-9]+)*$' $dbase/$name-footprint && run_ldconfig
 
 # Auto post-install infopages in base.
 for i in $(grep '^usr/share/info/[^-]*$' $filesnewpackage); do
@@ -394,7 +413,7 @@ done
 
 # Auto post-install for tex packages
 if grep -q '^usr/local/share/texmf/' $filesnewpackage; then
-    mktexlsr /usr/local/share/texmf/
+    mktexlsr $root/usr/local/share/texmf/
 fi
 
 # TODO, make this a configurable function.

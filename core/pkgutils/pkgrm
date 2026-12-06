@@ -85,11 +85,10 @@ EOF
 
 dbase()
 {
-    root=$1
+    # Strip a trailing slash, paths are built as $root/path.  The
+    # existence of $dbase is checked after option parsing.
+    root=${1%/}
     dbase=$root/var/package
-    if [ ! -d $dbase ]; then
-        error "database directory $dbase not found."
-    fi
 }
 
 dbase
@@ -109,8 +108,7 @@ while [ $# -gt 0 ]; do
             exit 0
             ;;
         -*)
-            error "Illegal option: $1"
-            exit 1
+            error 1 "Illegal option: $1"
             ;;
         *)
             [ -n "$2" ] && error 1 "packagename must be the last argument."
@@ -138,29 +136,37 @@ fi
 
 mktempfiles
 
+# Remove info-entries while the info files still exist,
+# install-info --delete fails if they are gone.
+for i in $(grep '^usr/share/info/[^-]*$' $filesoldpackage); do
+    /usr/bin/install-info --delete $root/$i $root/usr/share/info/dir
+done
+for i in $(grep '^usr/local/info/[^-]*$' $filesoldpackage); do
+    /usr/bin/install-info --delete $root/$i $root/usr/local/info/dir
+done
+
 # Do the actual removing of files and directories.
 (
-    cd ${root:=/}
-    # First remove all the files that are not directories
-    cat $filesoldpackage | xargs -r -I % rm -f '%'
+    cd "${root:-/}"
+    # First remove all the files that are not directories. Read
+    # line by line, xargs would mangle names with quotes.
+    while IFS= read -r i; do
+        rm -f "$i"
+    done < $filesoldpackage
     # Then remove all the empty directories provided by this package
-    cat $dirsoldpackage | xargs -r -I % rmdir -p '%' > /dev/null 2>&1
+    while IFS= read -r i; do
+        rmdir -p "$i" > /dev/null 2>&1
+    done < $dirsoldpackage
     # remove rejects from the package.
     rm -rf $rejects/$name
 )
 
 # Run ldconfig if the package contained libraries.
-grep -Fq '\.so' $dbase/$name-footprint && ldconfig -R
-
-# Auto post-uninstall infopages.
-for i in $(grep -E '^usr/local/info/[^-]*$' $filesoldpackage); do
-    # message "removing ${i##*/} info-entry."
-    /usr/bin/install-info --delete $root/$i /usr/local/info/dir
-done
+grep -Eq '\.so(\.[0-9]+)*$' $dbase/$name-footprint && run_ldconfig
 
 # Auto post-uninstall for tex packages
 if grep -q '^usr/local/share/texmf/' $filesoldpackage; then
-    mktexlsr /usr/local/share/texmf/
+    mktexlsr $root/usr/local/share/texmf/
 fi
 
 
@@ -176,7 +182,7 @@ typeset -f post-uninstall > /dev/null || exit 0
 message "Request to execute these commands with root permissions:"
 print '\001\033[31m\001'
 typeset -f post-uninstall
-question 'Run this post-install script? [y/N]'
+question 'Run this post-uninstall script? [y/N]'
 case $answer in
     y*|Y*)
         replaceyn Y
