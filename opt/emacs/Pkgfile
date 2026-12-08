@@ -23,7 +23,8 @@ build()
     ./autogen.sh
     ./configure \
         --with-native-compilation=aot \
-        --with-tree-sitter
+        --with-tree-sitter \
+        --with-pgtk
     make
     make install DESTDIR=$PKG
 }
