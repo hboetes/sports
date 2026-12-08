@@ -2,7 +2,7 @@
 # Dependencies: dnf install wlroots-devel xcb-util-wm-devel
 # Dependencies:
 
-name=luceole
+name=luciole
 version=git
 release=1
 branch=main
