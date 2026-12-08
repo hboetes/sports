@@ -18,6 +18,7 @@ source=(
     remind.sh
     slowcat.c
     statusbar_right.c
+    umprop.sh
     # wallpaper.sh
     whitelist-generator.py
 )
