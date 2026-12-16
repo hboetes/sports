@@ -1,0 +1,17 @@
+# Description:  control pipewire as directly as possible in an organized and visual way
+# URL:          https://github.com/dimtpap/coppwr.git
+# Dependencies: rust
+
+name=coppwr
+version=git
+release=1
+branch=main
+source=(https://github.com/dimtpap/coppwr.git)
+
+build()
+{
+    # export PATH=$PATH:$HOME/.cargo/bin
+    cd $name
+    cargo build --release --locked
+    install -D target/release/$name $PKG/usr/local/bin/$name
+}
