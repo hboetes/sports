@@ -1,0 +1,14 @@
+#!/bin/bash
+[ "$1" = add ] || exit 0
+WARN_DAYS=90
+for key in /var/lib/sbctl/keys/*/; do
+    pem="${key}$(basename ${key}).pem"
+    expiry=$(openssl x509 -in "$pem" -noout -enddate | cut -d= -f2)
+    [ -n "$expiry" ] || { echo "WARNING: could not read $pem" >&2; continue; }
+    expiry_epoch=$(date -d "$expiry" +%s)
+    now_epoch=$(date +%s)
+    days_left=$(( (expiry_epoch - now_epoch) / 86400 ))
+    if [ $days_left -le $WARN_DAYS ]; then
+        printf '\e[31m+----------\n| WARNING: Your sbctl signing key %s is about to expire (%d days)\n+----------\e[0m\n' "$pem" "$days_left"
+    fi
+done

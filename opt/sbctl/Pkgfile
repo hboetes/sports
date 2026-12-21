@@ -1,0 +1,21 @@
+# Description:  secure boot key manager capable of setting up secure boot
+# Dependencies: go asciidoc pcsc-lite-devel
+
+name=sbctl
+version=git
+release=1
+source=(
+    https://github.com/Foxboron/sbctl.git
+    92-sbctl-expiry.install
+)
+
+build()
+{
+    # This package really needs to be installed in /usr since
+    # /usr/local/lib/kernel/install.d/ is not read.
+    export PREFIX=/usr
+    install -Dm755 $SRC/92-sbctl-expiry.install $PKG/usr/lib/kernel/install.d/92-sbctl-expiry.install
+    cd $name
+    make
+    make -e install DESTDIR=$PKG
+}
