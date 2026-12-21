@@ -19,7 +19,7 @@ for i in $packages; do
     # inside [[ ]], so expand it here.
     newest=(/usr/pkgmk/package/${i}_*.pkg.tar.gz(N.om[1]))
     if [[ -n $newest && $newest -nt /var/package/$i-footprint ]]; then
-        echo "A updated package is available for ${i}."
+        echo "An updated package is available for ${i}."
         reinstall+=$i
         continue
     fi
