@@ -3,7 +3,7 @@
 
 name=picard
 version=git
-release=3.0.5
+release=3.0.6
 source=(
     https://github.com/metabrainz/picard.git
 )
