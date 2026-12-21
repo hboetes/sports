@@ -31,10 +31,14 @@ post_transaction:systemd-boot*:in::/usr/bin/sbctl --quiet sign-all
 EOF
 }
 
+# Needed once, after creating and enrolling the keys. From then on the dnf
+# action keeps these signed:
+#   sbctl sign -s -o /usr/libexec/fwupd/efi/fwupdx64.efi.signed /usr/libexec/fwupd/efi/fwupdx64.efi
+#   sbctl sign -s -o /usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed /usr/lib/systemd/boot/efi/systemd-bootx64.efi
 post-install()
 {
     # The fwupd binary is signed with our own key, so don't go through shim.
-    if ! rg -q '^DisableShimForSecureBoot=true' /etc/fwupd/fwupd.conf; then
+    if ! grep -q '^DisableShimForSecureBoot=true' /etc/fwupd/fwupd.conf; then
         printf '\n[uefi_capsule]\nDisableShimForSecureBoot=true\n' >> /etc/fwupd/fwupd.conf
     fi
 }
