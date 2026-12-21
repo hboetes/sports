@@ -5,15 +5,46 @@
 name=noctalia
 version=git
 release=1
-branch=main
+# branch=main
+branch=feat/night-light-solar-fade
 source=(
-    https://github.com/noctalia-dev/noctalia.git
+    https://github.com/hboetes/noctalia.git
 )
 
 build()
 {
+    local repo=$PKGMK_SOURCE_DIR/$name
+    if ! git -C $repo remote | grep -q upstream; then
+        git -C $repo remote add upstream https://github.com/noctalia-dev/noctalia.git
+        git -C $repo config rerere.enabled true
+        git -C $repo config pull.rebase true
+        git -C $repo fetch upstream
+        git -C $repo branch --set-upstream-to=upstream/main $branch
+        git -C $repo pull
+        rm -rf $SRC/$name
+        cp -r $repo $SRC
+    fi
     cd $SRC/$name
+    # stop if a rebase is waiting for conflict resolution
+    [[ ! -d .git/rebase-merge ]]
     just configure release
     just build release
     DESTDIR=$PKG just install release
 }
+
+# build()
+# {
+#     cd $SRC/$name
+#     if ! git remote | grep -q upstream; then
+#         git remote add upstream https://github.com/noctalia-dev/noctalia.git
+#         git config rerere.enabled true
+#         git fetch upstream
+#         git switch feat/night-light-solar-fade
+#     fi
+#     # rebase
+#     git fetch upstream
+#     git rebase upstream/main
+#     just configure release
+#     just build release
+#     DESTDIR=$PKG just install release
+# }

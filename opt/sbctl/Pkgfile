@@ -1,5 +1,5 @@
 # Description:  secure boot key manager capable of setting up secure boot
-# Dependencies: go asciidoc pcsc-lite-devel
+# Dependencies: go asciidoc pcsc-lite-devel libdnf5-plugin-actions
 
 name=sbctl
 version=git
@@ -14,8 +14,27 @@ build()
     # This package really needs to be installed in /usr since
     # /usr/local/lib/kernel/install.d/ is not read.
     export PREFIX=/usr
-    install -Dm755 $SRC/92-sbctl-expiry.install $PKG/usr/lib/kernel/install.d/92-sbctl-expiry.install
+    install -Dm755 $SRC/92-sbctl-expiry.install $PKG/$PREFIX/lib/kernel/install.d/92-sbctl-expiry.install
     cd $name
     make
     make -e install DESTDIR=$PKG
+    # Save signed kernels to the database, see:
+    # https://github.com/Foxboron/sbctl/issues/494
+    sed -i 's/sbctl sign "\$IMAGE_FILE"/sbctl sign -s "$IMAGE_FILE"/' $PKG/$PREFIX/lib/kernel/install.d/91-sbctl.install
+    # Debian only script:
+    rm -rf $PKG/$PREFIX/lib/kernel/postinst.d/
+    # Make sure all packages are signed after an update with dnf.
+    install -d $PKG/etc/dnf/libdnf5-plugins/actions.d
+    cat << EOF > $PKG/etc/dnf/libdnf5-plugins/actions.d/sbctl.actions
+post_transaction:fwupd-efi:in::/usr/bin/sbctl --quiet sign-all
+post_transaction:systemd-boot*:in::/usr/bin/sbctl --quiet sign-all
+EOF
+}
+
+post-install()
+{
+    # The fwupd binary is signed with our own key, so don't go through shim.
+    if ! rg -q '^DisableShimForSecureBoot=true' /etc/fwupd/fwupd.conf; then
+        printf '\n[uefi_capsule]\nDisableShimForSecureBoot=true\n' >> /etc/fwupd/fwupd.conf
+    fi
 }
