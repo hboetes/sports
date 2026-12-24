@@ -41,13 +41,13 @@ DEFAULT_DOMAINS = [
     "paypal.com",
     "linkedin.com",
     "amazon.com",
-    "telenet.be",
     "axis-simulation.com",
     "easybank.at",
     "payr.co.at",
     "bike24.net",
     "digid.nl",
     "weblate.org",
+    "fai.org",
 ]
 
 
