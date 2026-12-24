@@ -1,0 +1,2016 @@
+#!/usr/bin/zsh -f
+#
+# prt-get - package management frontend for the sports pkgutils, in zsh
+# https://github.com/hboetes/sports
+#
+# Port of prt-get 5.19 (C++), (c) 2002-2005 by Johannes Winkelmann, jw@tks6.net
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# Install as prt-get; a symlink named prt-cache implies --cache.
+#
+# Adapted to sports, like the patches and sed commands in core/prt-get:
+#  - installed packages are read from /var/package/*-metadata
+#  - package files are called name_version-release, not name#version-release
+#  - the pkgutils are in /usr/local/bin
+# and beyond those:
+#  - the lock, cache and alias files are all in /var/package
+#  - fsearch reads footprint.gz, or footprint, instead of .footprint
+#
+# Deliberate differences from the C++ version:
+#  - failing to create the log directory is an error (exit 2); it used to be
+#    reported as "installed successfully"
+#  - remove --test leaves locks alone; it used to drop them
+#  - edit returns the exit status of the editor; it used to be 0
+#  - cycles are cut with --> in deptree and dependent --tree --recursive; they
+#    used to end in a segmentation fault
+#  - dependent sorts by name; it used to sort by memory address
+#  - printf, dup and logfile patterns are substituted in one pass, so a % in a
+#    port's data isn't expanded again
+#  - a comment after a setting in pkgmk.conf is ignored
+#  - an empty $PAGER or $EDITOR counts as unset
+#
+# Conventions: functions hand back scalars in REPLY and lists in reply,
+# so nothing forks except the external commands prt-get has to run.
+
+emulate -R zsh
+setopt extended_glob no_multibyte chase_dots
+zmodload zsh/regex zsh/datetime || exit 255
+zmodload -F zsh/files b:zf_mkdir b:zf_rm || exit 255
+zmodload -F zsh/stat b:zstat || exit 255
+
+# Byte semantics internally (the C++ version runs in the C locale). Commands we
+# start get the caller's LC_ALL back, see with_env.
+typeset -g  pg_lc_set=${+LC_ALL} pg_lc=${LC_ALL-}
+typeset -g +x LC_ALL=C
+typeset -g  FUNCNEST=100000
+
+readonly VERSION_STRING=5.19
+readonly CONF_FILE=/etc/prt-get.conf
+readonly CACHE_VERSION=V5
+readonly PKGDIR=/var/package
+readonly DEFAULT_CACHE_FILE=$PKGDIR/prt-get.cache
+readonly PKGUTILS_DIR=/usr/local/bin
+readonly ALIAS_STORE=$PKGDIR/prt-get.aliases
+readonly LOCKER_FILE=$PKGDIR/prt-get.locker
+
+readonly PG_GENERAL_ERROR=255 PG_ARG_ERROR=1
+readonly PG_INSTALL_ERROR=2 PG_PARTIAL_INSTALL_ERROR=3
+
+typeset -g  app=prt-get ret=0
+typeset -g  command_name=
+typeset -ga args                          # non-option arguments
+typeset -gA opt                           # command line switches
+typeset -ga cfg_mode cfg_line             # --config-{set,append,prepend}
+typeset -gA cfg                           # configuration
+typeset -ga root_path root_filter         # prtdir entries
+
+typeset -g  repo_ready=0
+typeset -gA repo                          # port name -> collection path
+typeset -ga repo_names                    # sorted port names
+typeset -ga shadow_name shadow_path       # filled for 'dup'
+
+# Pkgfile data, keyed by "path/name"
+typeset -gA p_loaded p_version p_release p_desc p_deps p_url
+typeset -gA p_packager p_maint p_readme p_pre p_post
+
+typeset -g  db_ready=0
+typeset -gA db                            # installed name -> version-release
+typeset -ga db_names                      # sorted installed names
+typeset -gA alias_provider                # name -> installed package
+
+typeset -ga locked
+typeset -g  locker_failed=0
+
+typeset -ga undef_name undef_installed    # undecidable version differences
+
+# The current transaction
+typeset -g  tx_active=0
+typeset -ga tx_names tx_deps tx_miss tx_miss_from tx_ignored tx_already
+typeset -ga tx_done tx_done_info tx_err tx_err_info
+
+### helpers ############################################################
+
+out() { print -r -- "$*" }
+err() { print -ru2 -- "$*" }
+
+strip() { REPLY=${${1##[[:space:]]#}%%[[:space:]]#} }
+
+# split $1 at $2; inner empty fields are kept, a trailing one is dropped
+split() {
+    reply=("${(@ps:$2:)1}")
+    [[ -n ${reply[-1]} ]] || reply[-1]=()
+}
+
+# Take the first, possibly quoted, character off rest and put it in c
+next_char() {
+    [[ $rest == \\?* ]] && rest=${rest[2,-1]}
+    c=${rest[1]} rest=${rest[2,-1]}
+}
+
+# Turn an fnmatch(3) pattern into a zsh one: only * ? [...] and \ are special
+fnmatch_to_zsh() {
+    local rest=$1 res= c before neg from classes head set tail carets dash
+    integer n last
+    while [[ -n $rest ]]; do
+        case $rest in
+            ([*?]*)
+                res+=${rest[1]} rest=${rest[2,-1]}
+                continue ;;
+            (\[*) ;;
+            (*)
+                next_char
+                res+=${(b)c}
+                continue ;;
+        esac
+
+        # A set. zsh has no quoting inside of [...], so take the set apart and
+        # rebuild it with each character where it isn't special.
+        before=$rest rest=${rest[2,-1]}
+        neg= classes= head= set= tail= carets= dash= from=1
+        [[ $rest == (\!|\^)* ]] && neg='^' rest=${rest[2,-1]}
+        while [[ -n $rest && ( -n $from || $rest != \]* ) ]]; do
+            from=
+            if [[ $rest == \[:[a-z]##:\]* ]]; then
+                classes+=${rest%%:\]*}:\] rest=${rest#*:\]}
+                continue
+            fi
+            next_char
+            (( n = last = #c ))
+            if [[ $rest == -[^\]]* ]]; then
+                rest=${rest[2,-1]}
+                next_char
+                (( last = #c ))
+            fi
+            for (( ; n <= last; ++n )); do
+                c=${(#)n}
+                case $c in
+                    (\])      head=']' ;;
+                    (-)       dash=- ;;
+                    (\\)      tail='\\' ;;
+                    (\[)      set+='[' ;;
+                    (\!|\^)   carets+=$c ;;
+                    (*)       set=$c$set ;;
+                esac
+            done
+        done
+
+        if [[ -z $rest ]]; then
+            res+='\[' rest=${before[2,-1]}      # not closed: a plain [
+            continue
+        fi
+        rest=${rest[2,-1]}
+        set=$head$classes$set$tail
+        if [[ -z $set$carets$dash ]]; then
+            [[ -n $neg ]] && res+='?' || res+='(x~x)'
+        elif [[ -z $neg$set ]]; then
+            # nothing safe to start the set with
+            c=$dash$carets
+            res+="(${(j:|:)${(@b)${(s::)c}}})"
+        else
+            res+="[$neg$set$carets$dash]"
+        fi
+    done
+    REPLY=$res
+}
+
+regex_valid() {
+    [[ -z $( { [[ x -regex-match $1 ]] } 2>&1 ) ]]
+}
+
+# filter <pattern> <string>...: matching strings end up in reply
+filter() {
+    local pat=$1 s; shift
+    if (( use_regex )); then
+        reply=()
+        regex_valid "$pat" || return 0
+        setopt local_options no_case_match
+        for s; do
+            [[ $s -regex-match $pat ]] && reply+=("$s")
+        done
+    elif [[ $pat == '*' ]]; then
+        reply=("$@")
+    else
+        fnmatch_to_zsh "$pat"
+        reply=("${(@M)@:#${~REPLY}}")
+    fi
+    return 0
+}
+
+create_dir() {
+    local tmp= d
+    [[ $1 == /* ]] && tmp=/
+    for d in "${(@s:/:)1}"; do
+        [[ -n $d ]] || continue
+        tmp+=$d/
+        if [[ ! -d $tmp ]] && ! zf_mkdir -m 755 -- "$tmp" 2>/dev/null; then
+            out "- can't create output directory $tmp"
+            return 1
+        fi
+    done
+}
+
+with_env() {
+    if (( pg_lc_set )); then
+        LC_ALL=$pg_lc "$@"
+    else
+        "$@"
+    fi
+}
+
+# run_shell <command line> [<log file>]
+run_shell() {
+    if [[ -n ${2-} ]]; then
+        with_env /bin/sh -c "$1" 2>&1 | with_env tee -a -- "$2"
+        return $pipestatus[1]
+    fi
+    with_env /bin/sh -c "$1"
+}
+
+ctime() { strftime -s REPLY '%a %b %e %H:%M:%S %Y' $EPOCHSECONDS }
+
+### command line #######################################################
+
+parse_args() {
+    local a
+    (( $# )) || return 1
+
+    for a; do
+        case $a in
+            (-v)                 (( opt[verbose] += 1 )) ;;
+            (-vv)                (( opt[verbose] += 2 )) ;;
+            (--force)            ;;
+            (--test)             opt[test]=1 ;;
+            (--cache)            opt[cache]=1 ;;
+            (--nodeps)           opt[nodeps]=1 ;;
+            (--all)              opt[all]=1 ;;
+            (--path)             opt[path]=1 ;;
+            (--log)              opt[log]=1 ;;
+            (--pre-install)      opt[pre]=1 ;;
+            (--post-install)     opt[post]=1 ;;
+            (--install-scripts)  opt[pre]=1 opt[post]=1 ;;
+            (--no-std-config)    opt[nostd]=1 ;;
+            (--prefer-higher|-ph) opt[higher]=1 ;;
+            (--strict-diff|-sd)  opt[strict]=1 ;;
+            (--regex)            opt[regex]=1 ;;
+            (--full)             opt[full]=1 ;;
+            (--recursive)        opt[recursive]=1 ;;
+            (--tree)             opt[tree]=1 ;;
+            (--depsort)          opt[depsort]=1 ;;
+            (-f|-fi)             opt[aargs]+=' -f' ;;
+            (-fr)                opt[margs]+=' -f' ;;
+            (-if|-uf|-im|-um|-kw|-ns) opt[margs]+=" $a" ;;
+            (--margs=*)          opt[margs]+=" ${a#*=}" ;;
+            (--aargs=*)          opt[aargs]+=" ${a#*=}" ;;
+            (--rargs=*)          opt[rargs]=${a#*=} ;;
+            (--sort=*)           opt[sort]=${a#*=} ;;
+            (--filter=*)         opt[filter]=${a#*=} opt[has_filter]=1 ;;
+            (--config=*)         opt[config]=${a#*=} opt[has_config]=1 ;;
+            (--config-append=*)  cfg_mode+=(append)  cfg_line+=("${a#*=}") ;;
+            (--config-prepend=*) cfg_mode+=(prepend) cfg_line+=("${a#*=}") ;;
+            (--config-set=*)     cfg_mode+=(set)     cfg_line+=("${a#*=}") ;;
+            (--install-root=*)   opt[root]=${a#*=} ;;
+            (--ignore=*)         opt[ignore]=${a#*=} ;;
+            (-*)
+                err "prt-get: Unknown option: $a"
+                exit $PG_GENERAL_ERROR ;;
+            (*)
+                if [[ -n $command_name ]]; then
+                    args+=("$a")
+                else
+                    command_name=$a
+                    (( ${+commands_table[$a]} )) || return 1
+                fi ;;
+        esac
+    done
+    [[ -n $command_name ]]
+}
+
+arg_count_failure() {
+    local s=
+    (( $1 > 1 )) && s=s
+    err "$app $command_name takes $2 $1 argument$s"
+    exit $PG_ARG_ERROR
+}
+need_min()   { (( $#args >= $1 )) || arg_count_failure $1 'at least' }
+need_max()   { (( $#args <= $1 )) || arg_count_failure $1 'at most' }
+need_exact() { (( $#args == $1 )) || arg_count_failure $1 exactly }
+
+### configuration ######################################################
+
+config_line() {
+    local line=$1 mode=${2-} dir filter val
+
+    case $line in
+        ((#i)prtdir*)
+            strip "${line[7,-1]}"; val=$REPLY
+            strip "${val%%:*}"; dir=$REPLY
+            filter=
+            [[ $val == *:* ]] && filter=${val#*:}
+            if [[ ! -d $dir || ! -r $dir ]]; then
+                err "[Config error: can't access $dir]"
+            elif [[ $mode == prepend ]]; then
+                root_path=("$dir" "${(@)root_path}")
+                root_filter=("$filter" "${(@)root_filter}")
+            else
+                root_path+=("$dir")
+                root_filter+=("$filter")
+            fi ;;
+        ((#i)cachefile*)  strip "${line[10,-1]}"; cfg[cachefile]=$REPLY ;;
+        ((#i)writelog*)   strip "${line[9,-1]}"
+                          [[ $REPLY == enabled ]] && cfg[writelog]=1 ;;
+        ((#i)logfile*)    strip "${line[8,-1]}"; cfg[logfile]=$REPLY ;;
+        ((#i)logmode*)    strip "${line[8,-1]}"
+                          [[ $REPLY == append ]] && cfg[appendlog]=1 ;;
+        ((#i)rmlog_on_success*)
+                          strip "${line[17,-1]}"
+                          [[ $REPLY == yes ]] && cfg[rmlog]=1 ;;
+        ((#i)readme*)     strip "${line[7,-1]}"
+                          case $REPLY in
+                              (compact)  cfg[readme]=compact ;;
+                              (disabled) cfg[readme]=off ;;
+                          esac ;;
+        ((#i)runscripts*) strip "${line[11,-1]}"
+                          [[ $REPLY == yes ]] && cfg[runscripts]=1 ;;
+        ((#i)preferhigher*)
+                          strip "${line[13,-1]}"
+                          [[ $REPLY == yes ]] && cfg[higher]=1 ;;
+        ((#i)useregex*)   strip "${line[9,-1]}"
+                          [[ $REPLY == yes ]] && cfg[regex]=1 ;;
+        ((#i)makecommand*)      strip "${line[12,-1]}"; cfg[make]=$REPLY ;;
+        ((#i)addcommand*)       strip "${line[11,-1]}"; cfg[add]=$REPLY ;;
+        ((#i)removecommand*)    strip "${line[14,-1]}"; cfg[remove]=$REPLY ;;
+        ((#i)runscriptcommand*) strip "${line[17,-1]}"; cfg[script]=$REPLY ;;
+    esac
+    return 0
+}
+
+read_config() {
+    local file=$CONF_FILE line i
+    (( opt[has_config] )) && file=${opt[config]}
+
+    if (( ! opt[nostd] )); then
+        if [[ ! -r $file ]]; then
+            err "Can't read config file $file. Exiting"
+            ret=$PG_GENERAL_ERROR
+            return
+        fi
+        for line in "${(@f)$(<$file)}"; do
+            strip "${line%%\#*}"
+            config_line "$REPLY"
+        done
+        (( opt[log] )) && cfg[writelog]=1
+    fi
+
+    for (( i = 1; i <= $#cfg_mode; ++i )); do
+        if [[ ${cfg_mode[i]} == set && ${cfg_line[i]} == (#i)prtdir* ]]; then
+            root_path=() root_filter=()
+        fi
+        config_line "${cfg_line[i]}" "${cfg_mode[i]}"
+    done
+}
+
+# Value of a pkgmk variable, as set in pkgmk.conf or else in pkgmk itself
+pkgmk_setting() {
+    local file s
+    local -a hits
+    for file in /etc/pkgmk.conf $PKGUTILS_DIR/pkgmk; do
+        [[ -r $file ]] || continue
+        s=$(<$file)
+        hits=("${(@M)${(@f)s}:#[[:space:]]#$1=*}")
+        (( $#hits )) || continue
+        s=$(with_env /bin/sh -c "${hits[-1]}"$'\n'"printf '%s\n' \"\$$1\"")
+        strip "${s%%$'\n'*}"
+        [[ -n $REPLY ]] && return
+    done
+    REPLY=
+}
+pkgmk_package_dir() { pkgmk_setting PKGMK_PACKAGE_DIR }
+pkgmk_compression() {
+    pkgmk_setting PKGMK_COMPRESSION_MODE
+    : ${REPLY:=gz}
+}
+
+### ports tree #########################################################
+
+repo_from_fs() {
+    local dup=${1-} i dir f name
+    local -a wanted
+    local -A seen
+
+    for (( i = 1; i <= $#root_path; ++i )); do
+        dir=${root_path[i]}
+        (( ${+seen[$dir]} )) && continue
+        strip "${root_filter[i]}"
+        wanted=(${(s:,:)${REPLY//[ $'\t']/,}})
+        (( $#wanted )) || seen[$dir]=1
+
+        # -^@: follow links, drop dangling ones
+        for f in "$dir"/*/Pkgfile(ND-^@); do
+            name=${${f%/Pkgfile}##*/}
+            (( $#wanted && ! ${wanted[(Ie)$name]} )) && continue
+            if (( ! ${+repo[$name]} )); then
+                repo[$name]=$dir
+            elif [[ -n $dup ]]; then
+                shadow_name+=("$name") shadow_path+=("$dir")
+            fi
+        done
+    done
+    repo_names=("${(@ok)repo}")
+}
+
+# 0 ok, 1 can't read, 2 wrong format
+repo_from_cache() {
+    [[ -r $1 && ! -d $1 ]] || return 1
+    local data=$(<$1) id
+    local -a l
+    integer i
+    [[ -n $data ]] || return 0
+    l=("${(@f)data}")
+    strip "${l[1]}"
+    [[ $REPLY == $CACHE_VERSION ]] || return 2
+
+    # 12 fields and an empty line per port
+    for (( i = 2; i + 11 <= $#l; i += 13 )); do
+        id=${l[i+1]}/${l[i]}
+        repo[${l[i]}]=${l[i+1]}
+        p_version[$id]=${l[i+2]}
+        p_release[$id]=${l[i+3]}
+        p_desc[$id]=${l[i+4]}
+        p_deps[$id]=${l[i+5]}
+        p_url[$id]=${l[i+6]}
+        p_packager[$id]=${l[i+7]}
+        p_maint[$id]=${l[i+8]}
+        p_readme[$id]=${l[i+9]}
+        p_pre[$id]=${l[i+10]}
+        p_post[$id]=${l[i+11]}
+        p_loaded[$id]=1
+    done
+    repo_names=("${(@ok)repo}")
+}
+
+cache_file() { REPLY=${cfg[cachefile]:-$DEFAULT_CACHE_FILE} }
+
+init_repo() {
+    (( repo_ready )) && return
+    repo_ready=1
+
+    if (( ! opt[cache] )); then
+        repo_from_fs "$@"
+        return
+    fi
+
+    local file
+    local -a conf_time cache_time
+    cache_file; file=$REPLY
+    repo_from_cache "$file"
+    case $? in
+        (1)
+            err "Can't open cache file: $file"
+            ret=$PG_GENERAL_ERROR
+            return ;;
+        (2)
+            err "warning: your cache file $file was made with an older version of prt-get."
+            err "Please regenerate it using"
+            err "  prt-get cache"
+            ret=$PG_GENERAL_ERROR
+            return ;;
+    esac
+
+    if zstat -A conf_time +ctime -- $CONF_FILE 2>/dev/null &&
+       zstat -A cache_time +ctime -- "$file" 2>/dev/null &&
+       (( conf_time[1] > cache_time[1] )); then
+        err "Error: Configuration changed after generating cache"
+        err "regenerate cache using 'prt-get cache'"
+        ret=$PG_GENERAL_ERROR
+        return
+    fi
+
+    [[ $app == prt-cache ]] || out "$app: using cache"
+}
+
+# Expand `uname -r` and `date +...` in a version, the only commands supported
+expand_version() {
+    local v=$1 open close body fmt
+    for open close in '`' '`' '$(' ')'; do
+        [[ $v == *"$open"* ]] || continue
+        v=${v//"${open}uname -r$close"/$(</proc/sys/kernel/osrelease)}
+        while [[ $v == *"${open}date"*+*"$close"* ]]; do
+            body=${${v#*"${open}date"}%%"$close"*}
+            [[ $body == *+* ]] || break
+            fmt=${${body#*+}%[\'\"]}
+            strftime -s REPLY "$fmt" $EPOCHSECONDS
+            v=${v/"${open}date$body$close"/$REPLY}
+        done
+    done
+    REPLY=$v
+}
+
+# pkg_load <path> <name>: read the Pkgfile once; REPLY is the key for p_*
+pkg_load() {
+    local id=$1/$2 line data val
+    REPLY=$id
+    (( ${+p_loaded[$id]} )) && return
+    p_loaded[$id]=1
+    p_readme[$id]=no p_pre[$id]=no p_post[$id]=no
+    [[ -r $id/Pkgfile && ! -d $id/Pkgfile ]] || return 0
+
+    data=$(<$id/Pkgfile)
+    for line in "${(@M)${(@f)data}:#[[:space:]]#(\#*:|version=|release=)*}"; do
+        line=${${line##[[:space:]]#}%%[[:space:]]#}
+        case $line in
+            (version=*)
+                strip "${${line#*=}%%\#*}"
+                [[ $REPLY == *[\`\$]* ]] && expand_version "$REPLY"
+                p_version[$id]=$REPLY ;;
+            (release=*)
+                strip "${${line#*=}%%\#*}"
+                p_release[$id]=$REPLY ;;
+            (*)
+                line=${line##[# $'\t']#}
+                val=${${${line#*:}##[[:space:]]#}%%[[:space:]]#}
+                case $line in
+                    ((#i)desc*)  p_desc[$id]=$val ;;
+                    ((#i)pack*)  p_packager[$id]=$val ;;
+                    ((#i)maint*) p_maint[$id]=$val ;;
+                    ((#i)url*)   p_url[$id]=$val ;;
+                    ((#i)dep*)   p_deps[$id]=${val//[ ,]##/,} ;;
+                esac ;;
+        esac
+    done
+
+    [[ -e $id/README ]]       && p_readme[$id]=yes
+    [[ -e $id/pre-install ]]  && p_pre[$id]=yes
+    [[ -e $id/post-install ]] && p_post[$id]=yes
+    REPLY=$id
+}
+
+# find_port <name>: REPLY is the key; false if there is no such port
+find_port() {
+    REPLY=
+    (( ${+repo[$1]} )) || return 1
+    pkg_load "${repo[$1]}" "$1"
+}
+
+port_or_fail() {
+    find_port "$1" && return
+    err "Package '$1' not found"
+    ret=$PG_GENERAL_ERROR
+    return 1
+}
+
+# version-release of the port with key $1
+vr() { REPLY=${p_version[$1]-}-${p_release[$1]-} }
+
+### package database ###################################################
+
+read_aliases() {
+    local line name data
+    typeset -gA alias_line
+    [[ -r $ALIAS_STORE ]] || return 0
+    data=$(<$ALIAS_STORE)
+    for line in "${(@f)data}"; do
+        strip "$line"; line=$REPLY
+        [[ -n $line && $line != \#* && $line == *:* ]] || continue
+        strip "${line%%:*}"; name=$REPLY
+        strip "${line#*:}"
+        alias_line[$name]=${REPLY//[ ,]##/,}
+    done
+}
+
+load_db() {
+    (( db_ready )) && return
+    local dir=${opt[root]-}$PKGDIR file name a REPLY
+    local -a l
+    [[ -d $dir && -r $dir ]] || return 1
+    db_ready=1
+
+    for file in "$dir"/*-metadata(ND); do
+        [[ -r $file && ! -d $file ]] || continue
+        # name=, version= and release=, in this order; the rest are functions
+        l=("${(@f)$(<$file)}")
+        [[ ${l[1]-} == name=?* && ${l[2]-} == version=* && ${l[3]-} == release=* ]] || continue
+        db[${l[1]#*=}]=${l[2]#*=}-${l[3]#*=}
+    done
+    db_names=("${(@ok)db}")
+
+    read_aliases
+    (( $#alias_line )) || return 0
+    for name in "${(@ok)alias_line}"; do
+        (( ${+db[$name]} )) || continue
+        for a in ${(s:,:)alias_line[$name]}; do
+            (( ${+alias_provider[$a]} )) || alias_provider[$a]=$name
+        done
+    done
+}
+
+is_installed() { load_db && (( ${+db[$1]} )) }
+
+# as above, but accept aliases; REPLY is the providing package, if any
+is_provided() {
+    REPLY=
+    load_db || return 1
+    (( ${+db[$1]} )) && return
+    REPLY=${alias_provider[$1]-}
+    [[ -n $REPLY ]]
+}
+
+### locked packages ####################################################
+
+read_locker() {
+    local data
+    if [[ ! -r $LOCKER_FILE ]]; then
+        locker_failed=1
+        return
+    fi
+    data=$(<$LOCKER_FILE)
+    locked=(${(f)data})
+}
+
+store_locker() {
+    create_dir ${LOCKER_FILE:h} || return 1
+    {
+        if (( $#locked )); then
+            print -rl -- "${(@)locked}" > $LOCKER_FILE
+        else
+            : > $LOCKER_FILE
+        fi
+    } 2>/dev/null
+}
+
+is_locked() { (( ${locked[(Ie)$1]} )) }
+
+### version comparison #################################################
+
+# strtol(3) over all of $1; false if it isn't entirely a number
+to_number() {
+    REPLY=0
+    [[ -z $1 ]] && return
+    [[ $1 == [[:space:]]#([+-]|)[0-9]## ]] || return 1
+    local sign=${(M)1:#*-*} n=${${1##[^0-9]#}##0#}
+    if (( $#n > 19 )) || [[ $#n -eq 19 && $n > 9223372036854775807 ]]; then
+        n=9223372036854775807
+    fi
+    REPLY=${sign:+-}${n:-0}
+}
+
+tokenize_mixed() {
+    local s=$1
+    reply=()
+    while [[ -n $s ]]; do
+        if [[ $s == [0-9]* ]]; then
+            reply+=("${(M)s##[0-9]##}") s=${s##[0-9]##}
+        else
+            reply+=("${(M)s##[^0-9]##}") s=${s##[^0-9]##}
+        fi
+    done
+}
+
+# compare_versions <v1> <v2>: REPLY is less, greater, equal or undefined
+compare_versions() {
+    local -a b1 b2 t1 t2 s1 s2
+    local x y n1 n2 names='alpha beta gamma delta'
+    integer i j k ok1 ok2 pos1 pos2
+
+    split "${1//-/_}" _; b1=("${(@)reply}")
+    split "${2//-/_}" _; b2=("${(@)reply}")
+    for (( i = 1; i <= $#b1 || i <= $#b2; ++i )); do
+        split "${b1[i]--1}" .; t1=("${(@)reply}")
+        split "${b2[i]--1}" .; t2=("${(@)reply}")
+        (( i > $#b1 )) && t1=(-1)
+        (( i > $#b2 )) && t2=(-1)
+
+        for (( j = 1; j <= $#t1 || j <= $#t2; ++j )); do
+            x=${t1[j]} y=${t2[j]}
+            (( j > $#t1 )) && x=-1
+            (( j > $#t2 )) && y=-1
+            [[ $x == "$y" ]] && continue
+
+            to_number "$x"; ok1=$? n1=$REPLY
+            to_number "$y"; ok2=$? n2=$REPLY
+            if (( ! ok1 && ! ok2 )); then
+                (( n1 < n2 )) && { REPLY=less; return }
+                (( n1 > n2 )) && { REPLY=greater; return }
+                continue
+            fi
+
+            tokenize_mixed "$x"; s1=("${(@)reply}")
+            tokenize_mixed "$y"; s2=("${(@)reply}")
+            for (( k = 1; k <= $#s1 || k <= $#s2; ++k )); do
+                x=${s1[k]} y=${s2[k]}
+                (( k > $#s1 )) && x=-1
+                (( k > $#s2 )) && y=-1
+
+                to_number "$x"; ok1=$? n1=$REPLY
+                to_number "$y"; ok2=$? n2=$REPLY
+                if (( ! ok1 && ! ok2 )); then
+                    (( n1 < n2 )) && { REPLY=less; return }
+                    (( n1 > n2 )) && { REPLY=greater; return }
+                    continue
+                fi
+
+                if (( $#x == 1 && $#y == 1 )); then
+                    [[ $x < $y ]] && { REPLY=less; return }
+                    [[ $x > $y ]] && { REPLY=greater; return }
+                elif [[ $names == *"$x"* && $names == *"$y"* ]]; then
+                    pos1=${#names%%"$x"*} pos2=${#names%%"$y"*}
+                    (( pos1 < pos2 )) && { REPLY=less; return }
+                    (( pos1 > pos2 )) && { REPLY=greater; return }
+                fi
+                [[ $x == "$y" ]] || { REPLY=undefined; return }
+            done
+        done
+    done
+    REPLY=equal
+}
+
+# Is the port version $1 an update for the installed version $2?
+compare_port() {
+    if [[ $1 == "$2" ]]; then
+        REPLY=equal
+    elif (( opt[higher] || ( cfg[higher] && ! opt[strict] ) )); then
+        compare_versions "$1" "$2"
+    else
+        REPLY=greater
+    fi
+}
+
+### transactions #######################################################
+
+tx_new() {
+    tx_names=("$@")
+    tx_deps=() tx_miss=() tx_miss_from=() tx_ignored=() tx_already=()
+    tx_done=() tx_done_info=() tx_err=() tx_err_info=()
+}
+
+# Collect ports and "a before b" edges, depth first
+tx_walk() {
+    local name=$1 parent=${2-} dep new=0
+    if (( ! ${+dep_index[$name]} )); then
+        dep_list+=("$name")
+        dep_index[$name]=$#dep_list
+        preds[$#dep_list]=0
+        new=1
+    fi
+    if [[ -n $parent ]] && (( dep_index[$name] != dep_index[$parent] )); then
+        (( preds[dep_index[$parent]] += 1 ))
+        succs[dep_index[$name]]+=" ${dep_index[$parent]}"
+    fi
+    (( new )) || return 0
+
+    find_port "$name"
+    for dep in ${(s:,:)p_deps[$REPLY]-}; do
+        [[ $dep == */?* && $dep != */ ]] && dep=${dep##*/}
+        if (( ${+repo[$dep]} )); then
+            tx_walk "$dep" "$name"
+        else
+            tx_miss+=("$dep") tx_miss_from+=("$name")
+        fi
+    done
+}
+
+# Fill tx_deps; REPLY is success, not_found or cyclic
+tx_calc_deps() {
+    local name i s valid=0
+    local -a dep_list preds succs order
+    local -A dep_index
+
+    for name in "${(@)tx_names}"; do
+        if (( ${+repo[$name]} )); then
+            valid=1
+        else
+            tx_miss+=("$name") tx_miss_from+=('')
+        fi
+    done
+    (( valid )) || { REPLY=not_found; return }
+
+    for name in "${(@)tx_names}"; do
+        (( ${+repo[$name]} )) && tx_walk "$name"
+    done
+
+    for (( i = 1; i <= $#dep_list; ++i )); do
+        (( preds[i] )) || order+=($i)
+    done
+    for (( i = 1; i <= $#order; ++i )); do
+        for s in ${=succs[order[i]]-}; do
+            (( --preds[s] )) || order+=($s)
+        done
+    done
+    (( $#order == $#dep_list )) || { REPLY=cyclic; return }
+
+    for i in $order; do
+        tx_deps+=("${dep_list[i]}")
+    done
+    REPLY=success
+}
+
+warn_not_found() { err "The package '${tx_miss[1]}' could not be found: " }
+
+log_line() { print -r -- "$1" >> "$log" }
+
+# install_package <key> <update>: build and add one port.
+# REPLY is the result, info ("<pre> <post>") the state of the scripts.
+install_package() {
+    local id=$1 update=$2
+    local name=${1##*/} coll=${1%/*} version=${p_version[$1]-} release=${p_release[$1]-}
+    local log= msg cmd cmdargs summary dir script=${cfg[script]:-sh}
+    local pre=- post=- from result=success
+    local -A m
+
+    msg="$app: ${${update:#0}:+updating}${${(M)update:#0}:+installing} $id"
+    out "$msg"
+
+    if (( cfg[writelog] )); then
+        [[ -n ${cfg[logfile]-} ]] || { REPLY=no_log_file; return }
+        m=('%n' "$name" '%p' "$coll" '%v' "$version" '%r' "$release")
+        log=${cfg[logfile]//(#m)%[npvr]/${m[$MATCH]}}
+        if [[ $log == */* ]]; then
+            create_dir "${log%/*}" || { REPLY=log_dir; return }
+        fi
+        [[ $log == /* ]] || log=$PWD/$log
+        (( cfg[appendlog] )) || zf_rm -f -- "$log" 2>/dev/null
+        { log_line "$msg" } 2>/dev/null || { REPLY=log_file; return }
+        ctime; log_line "$app: starting build $REPLY"
+    fi
+
+    cd -q -- "$id" 2>/dev/null
+
+    if (( opt[pre] || cfg[runscripts] )) && [[ -e $id/pre-install ]]; then
+        run_shell "$script ${(q-)id}/pre-install" "$log" && pre=ok || pre=failed
+        info="$pre $post"
+    fi
+
+    if ! run_shell "${cfg[make]:-$PKGUTILS_DIR/pkgmk} -d ${opt[margs]-}" "$log"; then
+        REPLY=pkgmk
+        return
+    fi
+
+    dir=$id
+    pkgmk_package_dir
+    if [[ -n $REPLY ]]; then
+        dir=$REPLY
+        msg="prt-get: Using PKGMK_PACKAGE_DIR: $dir"
+        (( opt[verbose] )) && out "$msg"
+        [[ -n $log ]] && log_line "$msg"
+    fi
+    cd -q -- "$dir" 2>/dev/null || { REPLY=pkgdest; return }
+
+    cmd=${cfg[add]:-$PKGUTILS_DIR/pkgadd}
+    cmdargs=
+    [[ -n ${opt[root]-} ]] && cmdargs="-r ${opt[root]} "
+    (( update )) && cmdargs+='-u '
+    [[ -n ${opt[aargs]-} ]] && cmdargs+="${opt[aargs]} "
+    pkgmk_compression
+    cmdargs+="${name}_$version-$release.pkg.tar.$REPLY"
+
+    if (( ! update )); then
+        summary="$app: installing $name $version-$release"
+    else
+        load_db; from=${db[$name]-}
+        if [[ $from == "$version-$release" ]]; then
+            summary="$app: reinstalling $name $from"
+        else
+            summary="$app: updating $name from $from to $version-$release"
+        fi
+    fi
+
+    out "$summary"
+    (( opt[verbose] )) && out "$app: $cmd $cmdargs"
+    if [[ -n $log ]]; then
+        ctime
+        log_line "$summary"
+        log_line "$app: $cmd $cmdargs"
+        log_line "$app: build done $REPLY"$'\n'
+    fi
+
+    if ! run_shell "$cmd $cmdargs" "$log"; then
+        REPLY=pkgadd
+        return
+    fi
+
+    if (( opt[post] || cfg[runscripts] )) && [[ -e $id/post-install ]]; then
+        run_shell "$script ${(q-)id}/post-install" "$log" && post=ok || post=failed
+        info="$pre $post"
+    fi
+
+    if [[ -n $log ]] && (( cfg[rmlog] && ! cfg[appendlog] )); then
+        zf_rm -f -- "$log" 2>/dev/null
+    fi
+    REPLY=success
+}
+
+# tx_install <update> <group>: REPLY is the overall result
+tx_install() {
+    local update=$1 group=$2 name id info
+    local -a ignore
+    (( $#tx_names )) || { REPLY=no_package; return }
+    split "${opt[ignore]-}" ,; ignore=("${(@)reply}")
+
+    for name in "${(@)tx_names}"; do
+        if (( ${ignore[(Ie)$name]} )); then
+            tx_ignored+=("$name")
+            continue
+        fi
+        if ! find_port "$name"; then
+            tx_miss+=("$name") tx_miss_from+=('')
+            (( group )) && { REPLY=not_found; return }
+            continue
+        fi
+        id=$REPLY
+        if (( ! update )) && is_provided "$name"; then
+            tx_already+=("$name")
+            continue
+        fi
+
+        info='- -'
+        if (( opt[test] )); then
+            REPLY=success
+        else
+            install_package "$id" $update
+        fi
+        case $REPLY in
+            (success)
+                tx_done+=("$name") tx_done_info+=("$info") ;;
+            (log_dir|log_file|no_log_file|pkgdest)
+                return ;;
+            (*)
+                tx_err+=("$name") tx_err_info+=("$info")
+                (( group )) && { REPLY=pkgmk; return } ;;
+        esac
+    done
+    REPLY=success
+}
+
+# " [pre: ok] [post: failed]", as far as the scripts were run
+pre_post() {
+    local pre=${1% *} post=${1#* }
+    REPLY="${${pre:#-}:+ [pre: $pre]}${${post:#-}:+ [post: $post]}"
+}
+
+# evaluate_result <update> [<interrupted>]: report on the transaction
+evaluate_result() {
+    local verb=install past=installed i name errors=0
+    local -a readmes
+    (( $1 )) && verb=update past=updated
+
+    if (( $#tx_ignored )); then
+        out $'\n-- Packages ignored'
+        print -rl -- "${(@)tx_ignored}"
+    fi
+
+    if (( $#tx_miss )); then
+        errors=1
+        out $'\n-- Packages not found'
+        for (( i = 1; i <= $#tx_miss; ++i )); do
+            out "${tx_miss[i]}${tx_miss_from[i]:+ from ${tx_miss_from[i]}}"
+        done
+    fi
+
+    if (( $#tx_err )); then
+        errors=1
+        out $'\n'"-- Packages where $verb failed"
+        for (( i = 1; i <= $#tx_err; ++i )); do
+            pre_post "${tx_err_info[i]}"
+            out "${tx_err[i]}$REPLY"
+        done
+    fi
+
+    if (( $#tx_already )); then
+        out $'\n-- Packages installed before this run (ignored)'
+        for name in "${(@)tx_already}"; do
+            is_provided "$name"
+            out "$name${REPLY:+ (provided by $REPLY)}"
+        done
+    fi
+
+    if (( $#tx_done )); then
+        out $'\n'"-- Packages $past"
+        for (( i = 1; i <= $#tx_done; ++i )); do
+            name=${tx_done[i]}
+            (( opt[path] )) && print -rn -- "${repo[$name]}/"
+            print -rn -- "$name"
+            if [[ ${p_readme[${repo[$name]}/$name]} == yes ]]; then
+                readmes+=("$name")
+                [[ ${cfg[readme]} == compact ]] && print -rn -- ' (README)'
+            fi
+            pre_post "${tx_done_info[i]}"
+            out "$REPLY"
+        done
+        if (( $#readmes )) && [[ ${cfg[readme]} == verbose ]]; then
+            out $'\n'"-- $past packages with README files:"
+            print -rl -- "${(@)readmes}"
+        fi
+    fi
+
+    if (( $#undef_name )); then
+        out $'\n-- Packages with undecidable version difference (use --strict-diff)'
+        for (( i = 1; i <= $#undef_name; ++i )); do
+            vr "${repo[${undef_name[i]}]}/${undef_name[i]}"
+            out "${undef_name[i]} (${undef_installed[i]} vs $REPLY)"
+        done
+    fi
+
+    out
+    if (( errors || ${2-0} )); then
+        ret=$PG_PARTIAL_INSTALL_ERROR
+    else
+        out "prt-get: $past successfully"
+    fi
+}
+
+execute_transaction() {
+    local update=$1 group=$2 verb=install failed=0
+    (( update )) && verb=update
+    tx_active=1
+
+    (( opt[test] )) && out "*** $app: test mode"
+    tx_install $update $group
+    case $REPLY in
+        (not_found)   out "$app: package(s) not found" ;;
+        (pkgmk)       out "$app: error while $verb" ;;
+        (no_package)  out "$app: no package specified for $verb" ;;
+        (pkgdest)
+            pkgmk_package_dir
+            out "$app: error changing to PKGDEST directory  $REPLY"
+            failed=1 ;;
+        (log_dir)
+            out "$app: can't create log file directory "
+            failed=1 ;;
+        (log_file)
+            out "$app: can't create log file"
+            failed=1 ;;
+        (no_log_file)
+            out "$app: no log file specified, but logging enabled"
+            failed=1 ;;
+    esac
+
+    if (( failed )); then
+        ret=$PG_INSTALL_ERROR
+    else
+        evaluate_result $update
+        (( opt[test] )) && out $'\n'"*** $app: test mode end"
+    fi
+    tx_active=0
+}
+
+on_signal() {
+    out 'prt-get: interrupted'
+    (( tx_active )) && evaluate_result 0 1
+    exit $1
+}
+
+### commands ###########################################################
+
+cmd_version() {
+    out "$app $VERSION_STRING by Johannes Winkelmann, jw@tks6.net"
+}
+
+print_ports() {
+    local name line
+    if (( ! $# )); then
+        out 'No matching packages found'
+        return 1
+    fi
+    for name; do
+        line=
+        (( opt[path] )) && line=${repo[$name]}/
+        line+=$name
+        if (( opt[verbose] )); then
+            find_port "$name"
+            line+=" ${p_version[$REPLY]-}-${p_release[$REPLY]-}"
+            (( opt[verbose] > 1 )) && line+=${p_desc[$REPLY]:+: ${p_desc[$REPLY]}}
+        fi
+        out "$line"
+    done
+}
+
+cmd_list() {
+    need_max 1
+    init_repo
+    filter "${args[1]-*}" "${(@)repo_names}"
+    print_ports "${(@)reply}"
+}
+
+cmd_search() {
+    need_exact 1
+    init_repo
+    local pat=${args[1]} name
+    local -a found
+    if (( ! desc_too )); then
+        if (( use_regex )); then
+            filter "$pat" "${(@)repo_names}"
+            found=("${(@)reply}")
+        else
+            found=("${(@M)repo_names:#*"$pat"*}")
+        fi
+    elif (( ! use_regex )); then
+        for name in "${(@)repo_names}"; do
+            if [[ $name != *"$pat"* ]]; then
+                find_port "$name"
+                [[ ${(L)p_desc[$REPLY]-} == *"${(L)pat}"* ]] || continue
+            fi
+            found+=("$name")
+        done
+    elif regex_valid "$pat"; then
+        setopt local_options no_case_match
+        for name in "${(@)repo_names}"; do
+            if [[ ! $name -regex-match $pat ]]; then
+                find_port "$name"
+                [[ ${p_desc[$REPLY]-} -regex-match $pat ]] || continue
+            fi
+            found+=("$name")
+        done
+    fi
+    print_ports "${(@)found}" || ret=$PG_GENERAL_ERROR
+}
+
+cmd_dup() {
+    if (( opt[cache] )); then
+        out "$app: command 'dup' can't work on a cache"
+        ret=$PG_GENERAL_ERROR
+        return
+    fi
+    init_repo dup
+
+    local format='%p1 %v1 > %p2 %v2\n' i name line
+    local -A m
+    if (( $#args )); then
+        format=${args[1]}
+    elif (( opt[verbose] )); then
+        format='* %n\n  %p1 %v1 preceeds over \n  %p2 %v2\n'
+    fi
+
+    for name in "${(@ou)shadow_name}"; do
+        find_port "$name"
+        m=('%n' "$name" '%p1' "$REPLY" '\n' $'\n')
+        vr "$REPLY"; m[%v1]=$REPLY
+        for (( i = 1; i <= $#shadow_name; ++i )); do
+            [[ ${shadow_name[i]} == "$name" ]] || continue
+            pkg_load "${shadow_path[i]}" "$name"
+            m[%p2]=$REPLY
+            vr "$REPLY"; m[%v2]=$REPLY
+            line=${format//(#m)(%n|%[pv][12]|\\n)/${m[$MATCH]}}
+            print -rn -- "$line"
+        done
+    done
+}
+
+cmd_info() {
+    need_exact 1
+    init_repo
+    port_or_fail "${args[1]}" || return
+    local id=$REPLY
+    local -a files
+    out "Name:         ${args[1]}"
+    out "Path:         ${id%/*}"
+    out "Version:      ${p_version[$id]-}"
+    out "Release:      ${p_release[$id]-}"
+    [[ -n ${p_desc[$id]-} ]]     && out "Description:  ${p_desc[$id]}"
+    [[ -n ${p_url[$id]-} ]]      && out "URL:          ${p_url[$id]}"
+    [[ -n ${p_packager[$id]-} ]] && out "Packager:     ${p_packager[$id]}"
+    [[ -n ${p_maint[$id]-} ]]    && out "Maintainer:   ${p_maint[$id]}"
+    [[ -n ${p_deps[$id]-} ]]     && out "Dependencies: ${p_deps[$id]}"
+    [[ ${p_readme[$id]} == yes ]] && files+=(README)
+    [[ ${p_pre[$id]} == yes ]]    && files+=(pre-install)
+    [[ ${p_post[$id]} == yes ]]   && files+=(post-install)
+    (( $#files )) && out "Files:        ${(j:,:)files}"
+    if (( opt[verbose] )) && [[ ${p_readme[$id]} == yes ]]; then
+        out $'\n-- README ------'
+        cmd_readme
+    fi
+}
+
+cmd_isinst() {
+    need_min 1
+    local name
+    for name in "${(@)args}"; do
+        if ! is_provided "$name"; then
+            out "package $name is not installed"
+            ret=$PG_GENERAL_ERROR
+        elif [[ -n $REPLY ]]; then
+            out "$name is provided by package $REPLY"
+        else
+            out "package $name is installed"
+        fi
+    done
+}
+
+cmd_listinst() {
+    need_max 1
+    load_db
+    filter "${args[1]-*}" "${(@)db_names}"
+    local name d
+    local -a names; names=("${(@)reply}")
+    local -A left
+
+    if (( ! $#names && $#args )); then
+        err "$app: No matching packages found"
+        ret=$PG_GENERAL_ERROR
+        return
+    fi
+
+    if (( opt[depsort] )); then
+        # one port at a time, so that cycles only affect the ports in them
+        init_repo
+        for name in "${(@)names}"; do left[$name]=1; done
+        for name in "${(@)names}"; do
+            (( ${+left[$name]} )) || continue
+            unset "left[${(b)name}]"
+            tx_new "$name"
+            tx_calc_deps
+            for d in "${(@)tx_deps}"; do
+                (( ${+left[$d]} )) || continue
+                out "$d"
+                unset "left[${(b)d}]"
+            done
+            out "$name"
+        done
+        return
+    fi
+
+    (( opt[verbose] > 1 )) && init_repo
+    for name in "${(@)names}"; do
+        d=$name
+        (( opt[verbose] )) && d+=" ${db[$name]}"
+        if (( opt[verbose] > 1 )) && find_port "$name"; then
+            d+=" ${p_desc[$REPLY]-}"
+        fi
+        out "$d"
+    done
+}
+
+install_ports() {
+    local update=$1 group=$2 deps=$3 name
+    local -a todo
+    need_min 1
+
+    if (( $#args == 1 )); then
+        if is_installed "${args[1]}"; then
+            if (( ! update )); then
+                out "package ${args[1]} is installed"
+                ret=$PG_GENERAL_ERROR
+                return
+            fi
+        elif (( update )); then
+            out "package ${args[1]} is not installed"
+            ret=$PG_GENERAL_ERROR
+            return
+        fi
+    fi
+
+    init_repo
+    todo=("${(@)args}")
+    if (( deps )); then
+        calc_deps_or_fail 'prt-get: cyclic dependencies found' "${(@)args}" || return
+        todo=()
+        for name in "${(@)tx_deps}"; do
+            is_installed "$name" || todo+=("$name")
+        done
+    fi
+    tx_new "${(@)todo}"
+    execute_transaction $update $group
+}
+cmd_install() { install_ports 0 0 0 }
+cmd_depinst() { install_ports 0 1 1 }
+cmd_grpinst() { install_ports 0 1 0 }
+cmd_update()  { install_ports 1 0 0 }
+
+# calc_deps_or_fail <message for cycles> <name>...
+calc_deps_or_fail() {
+    local msg=$1; shift
+    tx_new "$@"
+    tx_calc_deps
+    case $REPLY in
+        (cyclic)    err "$msg" ;;
+        (not_found) warn_not_found ;;
+        (*)         return 0 ;;
+    esac
+    ret=$PG_GENERAL_ERROR
+    return 1
+}
+
+cmd_quickdep() {
+    need_min 1
+    init_repo
+    calc_deps_or_fail 'prt-get: cyclic dependencies found' "${(@)args}" || return
+    out "${(j: :)tx_deps} "
+}
+
+cmd_depends() {
+    need_min 1
+    init_repo
+    calc_deps_or_fail 'prt-get: cyclic dependencies found' "${(@)args}" || return
+
+    local name line i
+    out '-- dependencies ([i] = installed)'
+    for name in "${(@)tx_deps}"; do
+        is_provided "$name" && line='[i] ' || line='[ ] '
+        (( opt[path] )) && line+=${repo[$name]}/
+        out "$line$name${REPLY:+ (provided by $REPLY)}"
+    done
+    if (( $#tx_miss )); then
+        out $'\n-- missing packages'
+        for (( i = 1; i <= $#tx_miss; ++i )); do
+            out "${tx_miss[i]}${tx_miss_from[i]:+ from ${tx_miss_from[i]}}"
+        done
+    fi
+}
+
+cmd_deptree() {
+    need_exact 1
+    init_repo
+    local name=${args[1]} mark='[ ] ' head='-- dependencies ([i] = installed'
+    port_or_fail "$name" || return
+    [[ -n ${p_deps[$REPLY]-} ]] || return 0
+    typeset -gA tree_shown tree_active
+    (( opt[all] )) || head+=", '-->' = seen before"
+    out "$head)"
+    is_installed "$name" && mark='[i] '
+    out "$mark$name"
+    tree_active[$name]=1
+    deptree_level 2 "$name"
+}
+
+# deptree_level <indent> <name>
+deptree_level() {
+    local indent=$1 dep line
+    local -a deps
+    find_port "$2"
+    split "${p_deps[$REPLY]-}" ,; deps=("${(@)reply}")
+    for dep in "${(@)deps}"; do
+        is_provided "$dep" && line='[i] ' || line='[ ] '
+        line+="${(l:indent:)}$dep${REPLY:+ (provided by $REPLY)}"
+        if ! find_port "$dep"; then
+            out "$line (not found in ports tree)"
+        elif [[ -z ${p_deps[$REPLY]-} ]]; then
+            out "$line"
+        elif (( ${+tree_shown[$dep]} || ${tree_active[$dep]:-0} )); then
+            out "$line -->"
+        else
+            out "$line"
+            tree_active[$dep]=1
+            deptree_level $(( indent + 2 )) "$dep"
+            tree_active[$dep]=0
+            (( opt[all] )) || tree_shown[$dep]=1
+        fi
+    done
+}
+
+cmd_dependent() {
+    need_exact 1
+    init_repo
+    local name dep
+    typeset -gA rev_deps tree_shown tree_active    # dependency -> dependents
+    for name in "${(@)repo_names}"; do
+        find_port "$name"
+        for dep in ${(us:,:)p_deps[$REPLY]-}; do
+            rev_deps[$dep]+=$name$'\n'
+        done
+    done
+    (( opt[tree] )) && out "${args[1]}"
+    tree_active[${args[1]}]=1
+    dependent_level 2 "${args[1]}"
+}
+
+# dependent_level <indent> <name>
+dependent_level() {
+    local name line
+    for name in ${(f)rev_deps[$2]-}; do
+        if (( opt[recursive] && ! opt[tree] )); then
+            (( ${+tree_shown[$name]} )) && continue
+            tree_shown[$name]=1
+        fi
+        (( opt[all] )) || is_installed "$name" || continue
+
+        line=
+        (( opt[tree] )) && line=${(l:$1:)}
+        line+=$name
+        find_port "$name"
+        if (( opt[verbose] )); then
+            line+=" ${p_version[$REPLY]-}-${p_release[$REPLY]-}"
+            (( opt[verbose] > 1 )) && line+=":  ${p_desc[$REPLY]-}"
+        fi
+        if (( opt[recursive] )); then
+            if (( opt[tree] && ${tree_active[$name]:-0} )); then
+                out "$line -->"
+                continue
+            fi
+            out "$line"
+            tree_active[$name]=1
+            dependent_level $(( $1 + 2 )) "$name"
+            tree_active[$name]=0
+        else
+            out "$line"
+        fi
+    done
+}
+
+cmd_listorphans() {
+    init_repo
+    load_db
+    local name dep line
+    local -A required
+    for name in "${(@)db_names}"; do
+        find_port "$name" || continue
+        for dep in ${(s:,:)p_deps[$REPLY]-}; do
+            required[$dep]=1
+        done
+    done
+    for name in "${(@)db_names}"; do
+        (( ${+required[$name]} )) && continue
+        line=$name
+        (( opt[verbose] )) && line+=" ${db[$name]}"
+        if (( opt[verbose] > 1 )) && find_port "$name"; then
+            line+=":  ${p_desc[$REPLY]-}"
+        fi
+        out "$line"
+    done
+}
+
+diff_line() {
+    printf '%-20s%-20s%-20s%s\n' "$1" "$2" "$3" "${4-}"
+}
+diff_header() {
+    diff_line Port Installed 'Available in the ports tree'
+    out
+}
+
+cmd_diff() {
+    init_repo
+    load_db
+    local name pat port i count=0 mark
+    local -A wanted
+    for pat in "${(@)args}"; do
+        filter "$pat" "${(@)db_names}"
+        for name in "${(@)reply}"; do wanted[$name]=1; done
+    done
+    if (( $#wanted < $#args )); then
+        err 'prt-get: no matching installed packages found'
+        ret=$PG_GENERAL_ERROR
+        return
+    fi
+
+    for name in "${(@)db_names}"; do
+        (( ! $#wanted || ${+wanted[$name]} )) || continue
+        find_port "$name" || continue
+        vr "$REPLY"; port=$REPLY
+        compare_port "$port" "${db[$name]}"
+        if [[ $REPLY == undefined ]]; then
+            undef_name+=("$name") undef_installed+=("${db[$name]}")
+        elif [[ $REPLY == greater ]]; then
+            mark=
+            is_locked "$name" && mark=locked
+            [[ -z $mark ]] || (( $#args || opt[all] )) || continue
+            if (( ++count == 1 )); then
+                out $'Differences between installed packages and ports tree:\n'
+                diff_header
+            fi
+            diff_line "$name" "${db[$name]}" "$port" $mark
+        fi
+    done
+
+    if (( $#undef_name )); then
+        out $'\n\nUndecidable version differences (use --strict-diff)\n'
+        diff_header
+        for (( i = 1; i <= $#undef_name; ++i )); do
+            vr "${repo[${undef_name[i]}]}/${undef_name[i]}"
+            diff_line "${undef_name[i]}" "${undef_installed[i]}" "$REPLY"
+        done
+    fi
+    (( count )) || out 'No differences found'
+}
+
+# Outdated, unlocked packages end up in reply
+outdated() {
+    local name
+    local -a found
+    load_db
+    for name in "${(@)db_names}"; do
+        is_locked "$name" && continue
+        find_port "$name" || continue
+        vr "$REPLY"
+        compare_port "$REPLY" "${db[$name]}"
+        case $REPLY in
+            (greater)   found+=("$name") ;;
+            (undefined) undef_name+=("$name") undef_installed+=("${db[$name]}") ;;
+        esac
+    done
+    reply=("${(@)found}")
+}
+
+cmd_quickdiff() {
+    init_repo
+    outdated
+    out "${(j: :)reply}${reply:+ }"
+}
+
+cmd_sysup() {
+    init_repo
+    outdated
+    local -a todo; todo=("${(@)reply}")
+    if (( ! $#todo )); then
+        out 'System is up to date'
+        return
+    fi
+    if (( ! opt[nodeps] )); then
+        calc_deps_or_fail 'cyclic dependencies' "${(@)todo}" || return
+        local -A want
+        local name
+        for name in "${(@)todo}"; do want[$name]=1; done
+        todo=()
+        for name in "${(@)tx_deps}"; do
+            (( ${+want[$name]} )) && todo+=("$name")
+        done
+    fi
+    tx_new "${(@)todo}"
+    execute_transaction 1 0
+}
+
+cmd_cache() {
+    if [[ $app == prt-cache ]]; then
+        err "$app: Can't create cache from cache. Use prt-get instead"
+        ret=$PG_GENERAL_ERROR
+        return
+    fi
+    init_repo
+    local file name id
+    local -a l; l=($CACHE_VERSION)
+    cache_file; file=$REPLY
+    if [[ $file == */* ]] && ! create_dir "${file%/*}"; then
+        err "Can't create cache directory $file"
+        ret=$PG_GENERAL_ERROR
+        return
+    fi
+    for name in "${(@)repo_names}"; do
+        find_port "$name"; id=$REPLY
+        l+=("$name" "${id%/*}" "${p_version[$id]-}" "${p_release[$id]-}"
+            "${p_desc[$id]-}" "${p_deps[$id]-}" "${p_url[$id]-}"
+            "${p_packager[$id]-}" "${p_maint[$id]-}"
+            "${p_readme[$id]}" "${p_pre[$id]}" "${p_post[$id]}" '')
+    done
+    if ! { print -rl -- "${(@)l}" > "$file" } 2>/dev/null; then
+        err "Can't open cache file $file for writing"
+        ret=$PG_GENERAL_ERROR
+    fi
+}
+
+cmd_path() {
+    need_exact 1
+    init_repo
+    port_or_fail "${args[1]}" && out "$REPLY"
+}
+
+cmd_printf() {
+    need_exact 1
+    init_repo
+    load_db
+    local pat='*' format=${args[1]} sort name id key line
+    local -A m sorted
+    (( opt[regex] )) && pat=.
+    (( opt[has_filter] )) && pat=${opt[filter]}
+    strip "${opt[sort]-}"; sort=$REPLY%n
+
+    m=('\n' $'\n' '\t' $'\t')
+    filter "$pat" "${(@)repo_names}"
+    for name in "${(@)reply}"; do
+        find_port "$name"; id=$REPLY
+        m[%n]=$name
+        m[%p]=${id%/*}
+        m[%v]=${p_version[$id]-}
+        m[%r]=${p_release[$id]-}
+        m[%d]=${p_desc[$id]-}
+        m[%e]=${p_deps[$id]-}
+        m[%u]=${p_url[$id]-}
+        m[%P]=${p_packager[$id]-}
+        m[%M]=${p_maint[$id]-}
+        m[%R]=${p_readme[$id]}
+        m[%E]=${p_pre[$id]}
+        m[%O]=${p_post[$id]}
+        if (( ! ${+db[$name]} )); then
+            m[%i]=no
+        elif [[ ${db[$name]} == "${m[%v]}-${m[%r]}" ]]; then
+            m[%i]=yes
+        else
+            m[%i]=diff
+        fi
+        is_locked "$name" && m[%l]=yes || m[%l]=no
+
+        key=${sort//(#m)%[npvrdeuPMREOil]/${m[$MATCH]}}
+        line=${format//(#m)(%[npvrdeuPMREOil]|\\[nt])/${m[$MATCH]}}
+        sorted[$key]=$line
+    done
+    for key in "${(@ok)sorted}"; do
+        [[ ${sorted[$key]} == [[:space:]]# ]] || print -rn -- "${sorted[$key]}"
+    done
+}
+
+# print_file <file>: through $PAGER if set
+print_file() {
+    [[ -e $1 ]] || return 1
+    if [[ -n ${PAGER-} ]]; then
+        run_shell "$PAGER ${(q-)1}"
+    elif [[ -r $1 && ! -d $1 ]]; then
+        with_env cat -- "$1"
+    fi
+    return 0
+}
+
+cmd_readme() {
+    need_exact 1
+    init_repo
+    port_or_fail "${args[1]}" && print_file "$REPLY/README"
+}
+
+cmd_cat() {
+    need_min 1
+    need_max 2
+    init_repo
+    port_or_fail "${args[1]}" || return
+    if ! print_file "$REPLY/${args[2]-Pkgfile}"; then
+        err "File '${args[2]-Pkgfile}' not found"
+        ret=$PG_GENERAL_ERROR
+    fi
+}
+
+cmd_edit() {
+    need_min 1
+    need_max 2
+    if [[ -z ${EDITOR-} ]]; then
+        err 'Environment variable EDITOR not set'
+        ret=$PG_GENERAL_ERROR
+        return
+    fi
+    init_repo
+    port_or_fail "${args[1]}" || return
+    run_shell "$EDITOR ${(q-)REPLY}/${(q-)args[2]-Pkgfile}"
+    ret=$?
+    (( ret )) && err 'error while execution the editor'
+}
+
+cmd_ls() {
+    need_exact 1
+    init_repo
+    port_or_fail "${args[1]}" || return
+    local f prefix=
+    (( opt[path] )) && prefix=$REPLY/
+    for f in "$REPLY"/*(NDon:t); do
+        out "$prefix$f"
+    done
+}
+
+cmd_current() {
+    need_exact 1
+    if is_installed "${args[1]}"; then
+        out "${db[${args[1]}]}"
+    else
+        out "Package ${args[1]} not installed"
+        ret=1
+    fi
+}
+
+cmd_fsearch() {
+    need_min 1
+    local pat='*' coarse='*' name file data i first=1 hit
+    local -a entries names
+    (( $#args == 1 )) && pat=${args[1]}
+    init_repo
+
+    if (( use_regex )); then
+        regex_valid "$pat" || { ret=$PG_GENERAL_ERROR; return }
+        setopt local_options no_case_match
+    else
+        fnmatch_to_zsh "${(L)pat}"; pat=$REPLY
+        # Matches every (lowercase) line whose file name can match, plus some
+        # more. Lets us skip most footprints before picking them apart.
+        (( opt[full] )) || coarse="*[/"$'\t'"]$pat(|/##|( |)->*)"
+    fi
+
+    for name in "${(@)repo_names}"; do
+        file=${repo[$name]}/$name/footprint
+        if [[ -f $file.gz && -r $file.gz ]]; then
+            data=$(gzip -dc < $file.gz)
+        elif [[ -f $file && -r $file ]]; then
+            data=$(<$file)
+        else
+            continue
+        fi
+        # permissions, owner, path[ -> target]
+        if [[ $coarse != '*' ]]; then
+            names=("${(@f)${(L)data}}")
+            [[ -n ${names[(r)${~coarse}]-} ]] || continue
+        fi
+        entries=("${(@M)${(@f)data}:#*$'\t'*$'\t'?*}")
+        entries=("${(@)entries#*$'\t'*$'\t'}")
+        names=("${(@)entries%%( |)->*}")
+        if (( ! opt[full] )); then
+            names=("${(@)${(@)names%%/#}##*/}")
+        else
+            names=("${(@)names/#/}")
+            names=("/${(@)^names}")
+        fi
+
+        hit=0
+        if (( use_regex )); then
+            for (( i = 1; i <= $#names; ++i )); do
+                [[ ${names[i]} -regex-match $pat ]] || continue
+                fsearch_hit
+            done
+        else
+            names=("${(@L)names}")
+            [[ -n ${names[(r)${~pat}]-} ]] || continue
+            for (( i = 1; i <= $#names; ++i )); do
+                [[ ${names[i]} == ${~pat} ]] || continue
+                fsearch_hit
+            done
+        fi
+    done
+    (( first )) && ret=$PG_GENERAL_ERROR
+}
+
+fsearch_hit() {
+    if (( ! hit )); then
+        (( first )) || out
+        first=0 hit=1
+        out "Found in ${repo[$name]}/$name:"
+    fi
+    strip "${entries[i]}"
+    out "  /$REPLY"
+}
+
+cmd_lock() {
+    need_min 1
+    init_repo
+    local name
+    for name in "${(@)args}"; do
+        if ! is_installed "$name"; then
+            err "Package '$name' not found"
+            ret=$PG_GENERAL_ERROR
+            return
+        elif is_locked "$name"; then
+            err "Already locked: $name"
+            ret=$PG_GENERAL_ERROR
+        else
+            locked+=("$name")
+        fi
+    done
+    save_locks
+}
+
+cmd_unlock() {
+    need_min 1
+    local name
+    for name in "${(@)args}"; do
+        if ! is_locked "$name"; then
+            err "Not locked previously: $name"
+            ret=$PG_GENERAL_ERROR
+            return
+        fi
+        locked[(ie)$name]=()
+    done
+    save_locks
+}
+
+save_locks() {
+    store_locker && return
+    err 'Failed to write lock data'
+    ret=$PG_GENERAL_ERROR
+}
+
+cmd_listlocked() {
+    local name line
+    if (( locker_failed )); then
+        err 'Failed to open lock data file'
+        ret=$PG_GENERAL_ERROR
+    fi
+    load_db
+    (( $#db )) || return
+    (( opt[verbose] > 1 )) && init_repo
+    for name in "${(@)locked}"; do
+        line=$name
+        (( opt[verbose] )) && line+=" ${db[$name]-}"
+        if (( opt[verbose] > 1 )) && find_port "$name"; then
+            line+=": ${p_desc[$REPLY]-}"
+        fi
+        out "$line"
+    done
+}
+
+cmd_remove() {
+    need_min 1
+    local name cmd=${cfg[remove]:-$PKGUTILS_DIR/pkgrm} rargs=
+    local -a removed failed absent
+    [[ -n ${opt[root]-} ]] && rargs="-r ${opt[root]} "
+    rargs+="${opt[rargs]-} "
+
+    (( opt[test] )) && out "*** $app: test mode"
+    for name in "${(@)args}"; do
+        if ! is_installed "$name"; then
+            absent+=("$name")
+        elif (( opt[test] )); then
+            removed+=("$name")
+        elif run_shell "$cmd $rargs$name"; then
+            removed+=("$name")
+            if is_locked "$name"; then
+                locked[(ie)$name]=()
+                store_locker
+            fi
+        else
+            failed+=("$name")
+        fi
+    done
+
+    (( $#removed )) && print -rl -- '' '-- Packages removed' "${(@)removed}"
+    (( $#failed )) && print -rl -- '' '-- Packages where removal failed' "${(@)failed}"
+    (( $#absent )) && print -rl -- '' '-- Packages which were not installed' "${(@)absent}"
+    (( opt[test] )) && out "*** $app: test mode end"
+}
+
+cmd_dumpconfig() {
+    local i
+    dump() { printf '%-20s%s\n' "$1" "$2" }
+    yesno() { (( $1 )) && REPLY=yes || REPLY=no }
+
+    dump 'Alias file: ' $ALIAS_STORE
+    if (( ! opt[nostd] )); then
+        (( opt[has_config] )) && REPLY=${opt[config]} || REPLY=$CONF_FILE
+        dump 'Configuration file: ' "$REPLY"
+    fi
+    [[ -n ${cfg[cachefile]-} ]] && dump 'Cache file: ' "${cfg[cachefile]}"
+    [[ -n ${cfg[make]-} ]]      && dump 'Make command file: ' "${cfg[make]}"
+    [[ -n ${cfg[add]-} ]]       && dump 'Add command: ' "${cfg[add]}"
+    [[ -n ${cfg[remove]-} ]]    && dump 'Remove command: ' "${cfg[remove]}"
+    [[ -n ${cfg[script]-} ]]    && dump 'Runscript command: ' "${cfg[script]}"
+    yesno 'cfg[runscripts]'; dump 'Run scripts: ' $REPLY
+    yesno 'cfg[higher]';     dump 'Keep higher version:' $REPLY
+    dump 'Readme mode:  ' ${cfg[readme]}
+    out
+    [[ -n ${cfg[logfile]-} ]] && dump 'Log file: ' "${cfg[logfile]}"
+    yesno 'cfg[writelog]';  dump '  Write log: ' $REPLY
+    yesno 'cfg[appendlog]'; dump '  Append log: ' $REPLY
+    out
+    dump 'Pkgmk settings:' ''
+    pkgmk_package_dir; dump '  Package dir: ' "$REPLY"
+    pkgmk_compression; dump '  Compression mode: ' "$REPLY"
+    out
+    (( $#root_path == 1 )) && out 'Port directory: ' || out 'Port directories: '
+    for (( i = 1; i <= $#root_path; ++i )); do
+        out " ${root_path[i]}${root_filter[i]:+ (${root_filter[i]})}"
+    done
+}
+
+cmd_help() {
+    cmd_version
+    out "Usage: $app <command> [options]"
+    cat <<'EOT'
+where commands are:
+
+INFORMATION
+  help                       show this help
+  version                    show the current version
+  list     [<filter>]        show a list of available ports
+  printf   <format>          print formatted list of available ports
+  listinst [<filter>][--depsort]  show a list of installed ports
+  listorphans                list of ports with no packages depending on them
+  info     <port>            show info about a port
+  path     <port>            show path of a port
+  readme   <port>            show a port's readme file (if it exists)
+  dup                        Find duplicate ports
+  isinst   <port1 port2...>  print whether ports are installed
+  current  <port>            print installed version of port
+
+DIFFERENCES / CHECK FOR UPDATES
+  diff     <port1 port2...>  list outdated packages (or check args for change)
+  quickdiff                  same as diff but simple format
+          where opt can be:
+    --all            display locked ports too
+    --prefer-higher  prefer higher installed versions over lower ports
+    --strict-diff    override prefer higher configuration setting
+
+DEPENDENCIES
+  depends   <port1 port2...>  show dependencies for these ports
+  quickdep  <port1 port2...>  same as 'depends' but simple format
+  deptree   <port>            show dependencies tree for <port>
+  dependent [opt] <port>      show installed packages which depend on 'port'
+          where opt can be:
+                --all    list all dependent packages, not only installed
+                --recursive    print recursive listing
+                --tree         print recursive tree listing
+
+SEARCHING
+  search  <expr>     show port names containing 'expr'
+  dsearch <expr>     show ports containing 'expr' in the name or description
+  fsearch <pattern>  show file names in footprints matching 'pattern'
+
+INSTALL, UPDATE and REMOVAL
+  install [opt] <port1 port2...>    install ports
+  update  [opt] <port1 port2...>    update ports
+  grpinst [opt] <port1 port2...>    install ports, stop on error
+  depinst [opt] <port1 port2...>    install ports and their dependencies
+  remove [opt] <port1 port2...>     remove ports
+          where opt can be:
+                -f, -fi             force installation
+                -fr                 force rebuild
+                -uf                 update footprint
+                -if                 ignore footprint
+                -um                 update md5sum
+                -im                 ignore md5sum
+                --margs=<string>    pass 'string' to pkgmk
+                --aargs=<string>    pass 'string' to pkgadd
+                --rargs=<string>    pass 'string' to pkgrm
+                --test              test mode
+                --log               write log file
+                --ignore=<package1,package2,...>
+                                    Don't install/update those packages
+                --pre-install       execute pre-install script
+                --post-install      execute post-install script
+                --install-scripts   execute pre-install and post-install script
+
+SYSTEM UPDATE 
+  sysup [opt]                       update all outdated ports
+          where opt can be:
+                --nodeps            don't sort by dependencies
+                --test              test mode
+                --log               write log file
+                --prefer-higher     prefer higher installed versions over lower ones in ports tree
+                --strict-diff       override prefer higher configuration setting
+  lock <port1 port2...>             lock current version of packages
+  unlock <port1 port2...>           unlock packages
+  listlocked                        list locked packages
+
+FILE OPERATIONS 
+  ls <port>                         print a listing of the port's directory
+  cat <port> <file>                 print out 'port/file'
+  edit <port> <file>                edit 'port/file'
+
+GENERAL OPTIONS
+                -v                 Show version in listing
+                -vv                Show version and decription in listing
+
+                --path             Print path to port if appropriate (search, list, depends)
+
+                --cache             Use a cache file
+                --config=<file>     Use alternative configuration file
+                --install-root=..   Use alternative install root directory
+                --no-std-config     Don't parse default configuration file
+                --config-prepend=.. Prepend '..' to configuration
+                --config-append=..  Append '..' to configuration
+                --config-set=..     Set configuration data '..',
+                                       overriding config file
+EOT
+}
+
+
+### main ###############################################################
+
+typeset -gA commands_table; commands_table=(
+    help - version - list - search - dsearch - info - path - readme -
+    dup - isinst - listinst - listorphans - current - printf - diff -
+    quickdiff - depends - quickdep - deptree - dependent - fsearch -
+    install - depinst - grpinst - update - remove - sysup - lock -
+    unlock - listlocked - ls - cat - edit - cache - dumpconfig -
+)
+
+opt=(
+    verbose 0 test 0 cache 0 nodeps 0 all 0 path 0 log 0 pre 0 post 0 nostd 0
+    higher 0 strict 0 regex 0 full 0 recursive 0 tree 0 depsort 0
+    has_filter 0 has_config 0
+)
+cfg=(readme verbose writelog 0 appendlog 0 rmlog 0 runscripts 0 higher 0 regex 0)
+
+if [[ ${ZSH_ARGZERO:t} == *prt-cache* ]]; then
+    app=prt-cache
+    opt[cache]=1
+fi
+
+if ! parse_args "$@"; then
+    if [[ -n $command_name ]]; then
+        err "prt-get: Unknown command '$command_name'. try prt-get help for more information"
+    else
+        err 'prt-get: no command given. try prt-get help for more information'
+    fi
+    exit $PG_GENERAL_ERROR
+fi
+if (( opt[verbose] > 2 )); then
+    err "prt-get: can't specify both -v and -vv. "
+    exit $PG_GENERAL_ERROR
+fi
+
+read_config
+typeset -g use_regex=$(( cfg[regex] || opt[regex] )) desc_too=0
+read_locker
+
+trap 'on_signal 1' HUP
+trap 'on_signal 2' INT
+trap 'on_signal 3' QUIT
+trap 'on_signal 4' ILL
+
+if [[ $command_name == dsearch ]]; then
+    desc_too=1
+    cmd_search
+else
+    cmd_$command_name
+fi
+exit $ret

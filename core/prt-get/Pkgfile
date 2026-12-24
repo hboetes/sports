@@ -1,32 +1,30 @@
-# Description: A utility to simplify ports searching/installing
-# URL:         http://www.hta-bi.bfh.ch/~winkj/software_prt-get.html
+# Description: A utility to simplify ports and package management
+# URL:
 
 name=prt-get
 version=5.12
 release=1
+
 source=(
-    https://github.com/winkj/prt-get.git
-    prt-get.diff
+    prt-get
     prt-get.conf
-    prt-get-$version-pkgdir.diff
     ask_prepost
+    prt-cache.8
+    prt-get.8
+    prt-get.conf.5
 )
 
 build()
 {
-    cd $name
-    patch -p1 -i $SRC/prt-get-5.12-pkgdir.diff
-    sed -i 's|var/lib/pkg|var/package|' src/*
-    sed -i 's|/usr/bin|/usr/local/bin|' src/installtransaction.cpp
-    patch -p0 -i $SRC/prt-get.diff
-    aclocal
-    autoconf
-    autoheader
-    automake --add-missing
-    ./configure --prefix=/usr/local
-    make
-    make install DESTDIR=$PKG
-    install -d $PKG/etc
-    install -m 644 $SRC/prt-get.conf $PKG/etc
-    install -m 755 $SRC/ask_prepost $PKG/usr/local/bin
+    install -d                    $PKG/etc
+    install -d                    $PKG/usr/local/bin
+    install -d                    $PKG/usr/local/share/man/man5
+    install -d                    $PKG/usr/local/share/man/man8
+    install -m 644 prt-get.conf   $PKG/etc
+    install -m 755 ask_prepost    $PKG/usr/local/bin
+    install -m 755 prt-get        $PKG/usr/local/bin
+    ln -s prt-get                 $PKG/usr/local/bin/prt-cache
+    for i in prt-get.conf.5 prt-cache.8 prt-get.8; do
+        gzip -c $i > $PKG/usr/local/share/man/man${i[$#i]}/$i.gz
+    done
 }
