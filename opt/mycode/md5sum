@@ -11,4 +11,4 @@ e62c0ba54db83229940c5fdd16ef05b9  releaseupgrade.sh
 cd3b3b38594eed6118d05843e99e2d49  slowcat.c
 01b12240dacb2d1cb767eb8357525293  statusbar_right.c
 2722998ee3376b8fbf62a1796597b3f5  umprop.sh
-ab26821bca9c201e15d0354c427be55d  whitelist-generator.py
+a0a6af6724adfb7e9df38e6447e48b00  whitelist-generator.py
