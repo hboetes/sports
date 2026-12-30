@@ -1,0 +1,22 @@
+diff --git a/src/pgtkterm.c b/src/pgtkterm.c
+index 733c7d27c4..00e2e6a628 100644
+--- a/src/pgtkterm.c
++++ b/src/pgtkterm.c
+@@ -5111,6 +5111,17 @@ pgtk_handle_draw (GtkWidget *widget, cairo_t *cr, gpointer *data)
+ 	  cairo_set_source_surface (cr, src, 0, 0);
+ 	  cairo_paint (cr);
+ 	}
++      else if (f != NULL)
++	{
++	  /* Nothing has been rendered yet.  Paint the frame's background
++	     color, lest the background of the GTK theme show through.  */
++	  Emacs_Color bg;
++	  bg.pixel = FRAME_BACKGROUND_PIXEL (f);
++	  pgtk_query_color (f, &bg);
++	  cairo_set_source_rgb (cr, bg.red / 65535.0, bg.green / 65535.0,
++				bg.blue / 65535.0);
++	  cairo_paint (cr);
++	}
+     }
+   return FALSE;
+ }

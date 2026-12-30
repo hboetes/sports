@@ -8,7 +8,10 @@ version=31
 release=git
 branch=emacs-31
 # branch=master
-source=(git://git.savannah.gnu.org/emacs.git)
+source=(
+    git://git.savannah.gnu.org/emacs.git
+    emacs-pgtk-initial-background.diff
+)
 
 
 build()
@@ -19,7 +22,8 @@ build()
         LD_LIBRARY_PATH='/usr/local/lib/' \
         PKG_CONFIG_PATH='/usr/local/lib/pkgconfig'
 
-    cd $name*
+    cd emacs
+    patch_apply emacs-pgtk-initial-background
     ./autogen.sh
     ./configure \
         --with-native-compilation=aot \
