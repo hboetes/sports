@@ -1,0 +1,24 @@
+diff --git a/pcap-linux.c b/pcap-linux.c
+index efd052aa..89049a11 100644
+--- a/pcap-linux.c
++++ b/pcap-linux.c
+@@ -2389,6 +2389,19 @@ static int map_arphrd_to_dlt(pcap_t *handle, int arptype,
+ 		handle->linktype = DLT_LINUX_LAPD;
+ 		break;
+ 
++#ifndef ARPHRD_PFLOG
++#define ARPHRD_PFLOG	65000	/* not assigned, set by nft-pflogd */
++#endif
++	case ARPHRD_PFLOG:
++		/*
++		 * Packets logged by nftables, in the format of OpenBSD.
++		 * The address families are those of BSD as well, so
++		 * filters have to be generated as for a savefile.
++		 */
++		handle->linktype = DLT_PFLOG;
++		handle->bpf_codegen_flags |= BPF_OFFLINE_AF_HANDLING;
++		break;
++
+ 	case ARPHRD_NONE:
+ 		/*
+ 		 * No link-layer header; packets are just IP

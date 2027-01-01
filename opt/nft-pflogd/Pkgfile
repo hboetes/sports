@@ -1,0 +1,23 @@
+# Description:  pflog0 for nftables, view logged packets with: tcpdump -nei pflog0
+# URL:          https://github.com/hboetes/nft-pflogd
+# Dependencies: dnf install gcc make kernel-headers
+# Dependencies: prt-get install libpcap-pflog
+
+name=nft-pflogd
+version=git
+release=1
+branch=main
+source=(https://github.com/hboetes/nft-pflogd.git)
+
+build()
+{
+    cd $name
+    make
+    make install DESTDIR=$PKG
+}
+
+post-install()
+{
+    systemctl daemon-reload
+    systemctl try-restart nft-pflogd.service
+}

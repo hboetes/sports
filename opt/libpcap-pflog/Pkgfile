@@ -1,0 +1,30 @@
+# Description:  libpcap that knows pflog0, installed next to the one from Fedora
+# URL:          https://www.tcpdump.org/
+# Dependencies: dnf install gcc make flex bison libnl3-devel rdma-core-devel bluez-libs-devel
+
+# Keep the version in sync with the one from Fedora: rpm -q libpcap
+name=libpcap-pflog
+version=1.11.1
+release=1
+source=(
+    https://www.tcpdump.org/release/libpcap-$version.tar.xz
+    libpcap-pflog.patch
+)
+
+build()
+{
+    # Its own directory, so that no other library in /usr/local/lib gets
+    # involved. The file in ld.so.conf.d gives it priority over /usr/lib64.
+    local libdir=/usr/local/lib/libpcap-pflog
+
+    cd libpcap-$version
+    patch_apply libpcap-pflog
+    ./configure --prefix=/usr/local --libdir=$libdir --disable-dbus
+    make
+    make install-shared DESTDIR=$PKG
+    # Only for running programs, compile against libpcap-devel.
+    rm $PKG$libdir/libpcap.so
+
+    install -d $PKG/etc/ld.so.conf.d
+    echo $libdir > $PKG/etc/ld.so.conf.d/libpcap-pflog.conf
+}
